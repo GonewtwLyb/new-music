@@ -1,0 +1,50 @@
+// CI 专用 Gradle init 脚本（由 .github/workflows/*.yml 复制到
+// $GRADLE_USER_HOME/init.gradle 后生效，本地构建不受影响）。
+//
+// 背景：GitHub Actions 的共享出口 IP 访问 Maven Central（repo.maven.apache.org）
+// 会被限流返回 HTTP 429，构建在解析插件 classpath 时直接失败。
+//
+// 为什么不能只改 android/settings.gradle.kts：
+//   Flutter 通过 includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+//   引入自己的 Gradle 构建（project ':gradle'），它的仓库配置来自 Flutter SDK 本身
+//   （plugins { kotlin("jvm") } 走 SDK 自己 settings 的 pluginManagement），
+//   工程里的 settings / build 脚本管不到；init 脚本会应用到构建树内所有构建
+//   （含 included build），所以在这里给每个构建补上镜像仓库。
+//
+// 镜像只做「追加兜底」：官方仓库命中 429 会被 Gradle 标记不可用并继续尝试下一个，
+// 因此镜像排在后面同样能生效；已声明过的镜像 URL 会跳过，避免重复解析。
+
+def MIRRORS = [
+    'https://maven.aliyun.com/repository/gradle-plugin',
+    'https://maven.aliyun.com/repository/google',
+    'https://maven.aliyun.com/repository/public',
+]
+
+def addMirrors = { repos ->
+    MIRRORS.eachWithIndex { mirrorUrl, idx ->
+        def exists = repos.any { repo ->
+            repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository &&
+                repo.url != null &&
+                repo.url.toString().startsWith(mirrorUrl)
+        }
+        if (!exists) {
+            repos.maven { repo ->
+                repo.name = "md3Mirror${idx}"
+                repo.setUrl(mirrorUrl)
+            }
+        }
+    }
+}
+
+beforeSettings { settings ->
+    println "[md3-mirrors] 注入 Maven 镜像：${settings.rootDir}"
+    // 插件解析（plugins {} 块）与依赖解析
+    addMirrors(settings.pluginManagement.repositories)
+    addMirrors(settings.dependencyResolutionManagement.repositories)
+    // buildscript classpath（部分 included build 用 buildscript 声明仓库）
+    // 注意：project.repositories 不要动 —— Flutter SDK 的 gradle 构建设置了
+    // RepositoriesMode.FAIL_ON_PROJECT_REPOS，往项目级加仓库会直接报错。
+    settings.gradle.beforeProject { project ->
+        addMirrors(project.buildscript.repositories)
+    }
+}

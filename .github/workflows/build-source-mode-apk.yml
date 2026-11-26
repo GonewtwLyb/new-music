@@ -52,6 +52,16 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
+      # GitHub Actions 共享出口 IP 访问 Maven Central 会被限流（HTTP 429），
+      # Flutter SDK 自己的 Gradle 构建（included build）不吃工程内的仓库配置，
+      # 故用 init 脚本给构建树内所有构建补上国内镜像，官方源保留兜底。
+      - name: Configure Maven mirrors
+        run: |
+          set -e
+          mkdir -p "$HOME/.gradle"
+          cp android/ci/maven-mirrors.init.gradle "$HOME/.gradle/init.gradle"
+          echo "已安装 Gradle init 脚本：$HOME/.gradle/init.gradle"
+
       - name: Build APK
         run: |
           flutter build apk --release \

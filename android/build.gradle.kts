@@ -1,5 +1,9 @@
 allprojects {
     repositories {
+        // Maven Central 对 GitHub Actions 共享出口 IP 限流（HTTP 429），
+        // 依赖解析优先走国内镜像，官方仓库保留兜底。
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
         // SuperLyricApi / lyricon 等依赖托管在 JitPack

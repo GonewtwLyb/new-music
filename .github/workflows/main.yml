@@ -246,6 +246,14 @@ jobs:
       # ============================================================
       # 6. 构建 Android APK
       # ============================================================
+      # GitHub Actions 共享出口 IP 访问 Maven Central 会被限流（HTTP 429），
+      # Flutter SDK 自身的 Gradle 构建不吃工程内仓库配置，用 init 脚本注入国内镜像。
+      - name: Configure Maven mirrors
+        run: |
+          set -e
+          mkdir -p "$HOME/.gradle"
+          cp android/ci/maven-mirrors.init.gradle "$HOME/.gradle/init.gradle"
+
       - name: Flutter pub get
         run: flutter pub get
       - name: Flutter build APK (lite, arm64-v8a, Skia)

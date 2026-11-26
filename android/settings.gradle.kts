@@ -11,6 +11,12 @@ pluginManagement {
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
+        // Maven Central（repo.maven.apache.org）会对 GitHub Actions 的共享出口 IP 限流，
+        // 返回 HTTP 429 Too Many Requests，导致插件 classpath 解析失败。
+        // 构建期优先走国内镜像；镜像未同步的新版本（如 AGP 9.1.1）自动回落到官方仓库。
+        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -32,6 +38,9 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(org.gradle.api.initialization.resolve.RepositoriesMode.PREFER_PROJECT)
     repositories {
+        // 同上：Maven Central 在 CI 会被限流（429），镜像优先、官方兜底。
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
         maven { url = uri("https://jitpack.io") }
