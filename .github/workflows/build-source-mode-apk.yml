@@ -1,0 +1,88 @@
+name: Build Source Mode APK
+
+# 手动触发：只打「换源模式」所在的标准 lite arm64 包，便于快速验证。
+# 现有 ci.yml 仍会打 4 个包并自动建 Release；本工作流用于最小闭环。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build-source-mode-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build lite arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install \
+            "cmdline-tools;latest" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build APK
+        run: |
+          flutter build apk --release \
+            --flavor lite \
+            --split-per-abi \
+            --target-platform android-arm64 \
+            --android-project-arg=md3EnableImpeller=false
+
+      - name: Rename APK
+        run: |
+          set -e
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-lite-release.apk \
+             build/app/outputs/flutter-apk/MD3Music-source-mode-arm64.apk
+
+      - name: Verify QuickJS packaging
+        run: |
+          set -e
+          apk="build/app/outputs/flutter-apk/MD3Music-source-mode-arm64.apk"
+          # 原生库必须在（Dart FFI 直接 dlopen）
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/libfastdev_quickjs_runtime.so'
+          # Android 插件类必须不在 GeneratedPluginRegistrant 里；
+          # 否则 R8 裁掉插件类会在启动时抛 NoClassDefFoundError。
+          if unzip -p "$apk" classes.dex | strings | grep -q 'io.abner.flutter_js.FlutterJsPlugin'; then
+            echo "::error::flutter_js Android 插件仍被注册，启动会闪退"
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MD3Music-source-mode-arm64
+          path: build/app/outputs/flutter-apk/MD3Music-source-mode-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
