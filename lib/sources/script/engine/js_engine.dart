@@ -70,7 +70,7 @@ class JsEngine {
           return base64Encode(_inflate(data));
         }
         if (type == 'zlibDeflate') {
-          return base64Encode(const ZLibCodec().encode(data));
+          return base64Encode(ZLibCodec().encode(data));
         }
       } catch (e) {
         return 'error:$e';
@@ -82,12 +82,12 @@ class JsEngine {
   /// zlib / gzip / raw deflate 依次尝试，兼容不同音源的上游数据。
   List<int> _inflate(List<int> data) {
     try {
-      return const ZLibCodec().decode(data);
+      return ZLibCodec().decode(data);
     } catch (_) {}
     try {
-      return const ZLibCodec(gzip: true).decode(data);
+      return ZLibCodec(gzip: true).decode(data);
     } catch (_) {}
-    return const ZLibCodec(raw: true).decode(data);
+    return ZLibCodec(raw: true).decode(data);
   }
 
   Future<void> eval(String code, {String? name}) async {

@@ -37,10 +37,10 @@ class UserApiBridge {
         return {'value': utf8.decode(base64Decode(text), allowMalformed: true)};
       case 'zlibInflate':
         final data = base64Decode(payload['data']?.toString() ?? '');
-        return {'value': base64Encode(const ZLibCodec().decode(data))};
+        return {'value': base64Encode(ZLibCodec().decode(data))};
       case 'zlibDeflate':
         final data = base64Decode(payload['data']?.toString() ?? '');
-        return {'value': base64Encode(const ZLibCodec().encode(data))};
+        return {'value': base64Encode(ZLibCodec().encode(data))};
       default:
         throw StateError('未知桥接类型: $type');
     }

@@ -63,6 +63,8 @@ String encodeLxPlaylistId(LxPlatform platform, String rawId) =>
 ///
 /// 只负责「目录」：搜索、排行榜、歌单；取链/歌词/封面仍由自定义脚本完成。
 abstract class LxCatalog {
+  const LxCatalog();
+
   LxPlatform get platform;
 
   Future<List<Song>> search(String keyword, {int page = 1, int limit = 30});
