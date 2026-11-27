@@ -670,7 +670,7 @@ class _NeteaseStyleFullPlayerState extends State<NeteaseStyleFullPlayer>
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: PlayerSeekBar(
             position: player.position,
-            duration: player.duration,
+            duration: player.duration ?? song.duration,
             activeColor: Colors.white,
             inactiveColor: Colors.white.withValues(alpha: 0.24),
             labelColor: Colors.white.withValues(alpha: 0.6),

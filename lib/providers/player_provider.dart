@@ -4616,7 +4616,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
         final recovering = _failResolution(_currentSong, e.toString());
         notifyListeners();
         if (!recovering) {
-          await _handlePlaybackFailure(song, autoPlay: true);
+          await _handlePlaybackFailure(_currentSong!, autoPlay: true);
         }
       }
 
