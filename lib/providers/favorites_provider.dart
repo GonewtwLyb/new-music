@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/source/song_identity.dart';
 import '../data/models/song.dart';
 import '../data/repositories/favorites_repository.dart';
 import '../services/kugou_api/kugou_api_client.dart';
@@ -326,10 +327,13 @@ class FavoritesProvider extends ChangeNotifier {
 
   Future<void> toggleFavorite(Song song) async {
     final api = KugouApiClient();
-    final isLoggedIn = api.isLoggedIn;
+    // 换源（脚本）歌曲只存本地：id 是脚本编码，酷狗云端不认识；也不能因为
+    // 本地 API 未就绪/未登录而 awaits 网络，否则点红心看起来「没反应」。
+    final isScriptSong = song.isScriptSong;
+    final isLoggedIn = api.isLoggedIn && !isScriptSong;
 
-    // 动态获取"我喜欢"歌单的 listId
-    final playlist = await _getMyFavoritePlaylist();
+    // 动态获取"我喜欢"歌单的 listId（仅酷狗歌曲需要）
+    final playlist = isLoggedIn ? await _getMyFavoritePlaylist() : null;
     final listid = playlist?.listId ?? '2';
 
     if (_favoriteIds.contains(song.id)) {

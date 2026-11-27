@@ -109,7 +109,7 @@ Future<dynamic> _getJson(
         'Accept': 'application/json, text/plain, */*',
         ...?headers,
       })
-      .timeout(const Duration(seconds: 15));
+      .timeout(const Duration(seconds: 10));
   final text = utf8.decode(res.bodyBytes, allowMalformed: true).trim();
   final start = text.indexOf('{');
   final end = text.lastIndexOf('}');

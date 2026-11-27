@@ -141,6 +141,7 @@ const Set<String> kTwoPaneTabs = {
   'favorites',
   'search',
   'charts',
+  'playlists',
   'scene',
   'channel',
   'discover',

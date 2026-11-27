@@ -4355,7 +4355,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     final request = playbackRequest ?? _issuePlaybackRequest();
     final apiClient = KugouApiClient();
-    final usesKugou = SourceManager.instance.requiresKugouBackend(song);
+    final usesKugou = SourceManager.instance.requiresKugouBackend(song) &&
+        !SourceManager.instance.isScriptMode;
     // 换源模式不需要酷狗登录，也不启动 Rust 本地服务。
     // 先等凭证加载完成再判定登录态，避免启动窗口期误弹登录提示。
     if (usesKugou && !await apiClient.isLoggedInWhenReady()) {
@@ -4653,8 +4654,14 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (!_isPlaybackRequestCurrent(playbackRequest)) return;
     }
 
-    // 缓存未命中且未登录时才提示登录（先等凭证加载完成，避免启动期误判）
-    if (cachedPath == null && !await KugouApiClient().isLoggedInWhenReady()) {
+    // 缓存未命中且未登录时才提示登录（先等凭证加载完成，避免启动期误判）。
+    // 换源模式下脚本歌曲取链不依赖酷狗账号，不能要求登录。
+    final needsKugou =
+        SourceManager.instance.requiresKugouBackend(songs[startIndex]) &&
+            !SourceManager.instance.isScriptMode;
+    if (cachedPath == null &&
+        needsKugou &&
+        !await KugouApiClient().isLoggedInWhenReady()) {
       // v31：等待期被顶替则静默作罢——登录提示只属于仍在途的请求，防误弹。
       if (_isPlaybackRequestCurrent(playbackRequest)) {
         onLoginRequired?.call();
@@ -5920,7 +5927,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       final isScriptSong = song.isScriptSong;
       if (song.url == null || cachedUrlStale || isScriptSong) {
         // URL 不存在，或脚本直链需要每次刷新（token 有时效），需要解析。
+        // 换源模式下取链由脚本/内置平台负责，不强制酷狗登录。
         if (!isScriptSong &&
+            !SourceManager.instance.isScriptMode &&
             !await KugouApiClient().isLoggedInWhenReady()) {
           // 仅用户主动播放（play=true）才提示登录。play=false 是启动恢复等
           // 静默路径：启动早期登录 token 可能尚未从存储加载完成、本地服务器
@@ -7801,13 +7810,21 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   }) async {
     final want =
         audioQualityFromCode(quality ?? _audioQuality.value) ?? _audioQuality;
-    final resolved = await SourceManager.instance.resolveSongUrl(song, want);
-    if (resolved == null || resolved.url.isEmpty) return null;
-    return KugouPlayUrl(
-      url: resolved.url,
-      quality: resolved.actualCode,
-      isTrial: resolved.isTrial,
-    );
+    try {
+      // 换源脚本/平台接口偶发不返回，超时兜底避免播放器一直转圈卡住。
+      final resolved = await SourceManager.instance
+          .resolveSongUrl(song, want)
+          .timeout(const Duration(seconds: 25));
+      if (resolved == null || resolved.url.isEmpty) return null;
+      return KugouPlayUrl(
+        url: resolved.url,
+        quality: resolved.actualCode,
+        isTrial: resolved.isTrial,
+      );
+    } on TimeoutException {
+      debugPrint('[PlayerProvider] 取链超时，放弃本次解析');
+      return null;
+    }
   }
 
   Future<String?> _resolvePlaybackUrlImpl(Song song) async {

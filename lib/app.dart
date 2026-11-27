@@ -99,6 +99,7 @@ import 'modules/player/player_cover_shadow.dart';
 import 'modules/player/car_mode_panel.dart';
 import 'modules/player/secondary_mini_player.dart';
 import 'modules/playlist/playlist_page.dart';
+import 'modules/playlist/playlist_square_page.dart';
 import 'modules/search/search_page.dart';
 import 'modules/settings/settings_page.dart';
 import 'modules/library/library_page.dart';
@@ -1512,6 +1513,9 @@ class _MainLayoutState extends State<_MainLayout>
       case 'charts':
         page = const ChartsPage();
         break;
+      case 'playlists':
+        page = const PlaylistSquarePage();
+        break;
       case 'ip':
         page = const IpPage();
         break;
@@ -1624,6 +1628,15 @@ class _MainLayoutState extends State<_MainLayout>
             selected: isSelected,
             outlinedIcon: Icons.leaderboard_outlined,
             filledIcon: Icons.leaderboard,
+          ),
+          label: tab.label,
+        );
+      case 'playlists':
+        return NavigationDestination(
+          icon: _AnimatedTabIcon(
+            selected: isSelected,
+            outlinedIcon: Icons.playlist_play_outlined,
+            filledIcon: Icons.playlist_play,
           ),
           label: tab.label,
         );
@@ -1783,6 +1796,12 @@ class _MainLayoutState extends State<_MainLayout>
           selectedIcon: const Icon(Icons.leaderboard),
           label: label,
         );
+      case 'playlists':
+        return NavigationRailDestination(
+          icon: const Icon(Icons.playlist_play_outlined),
+          selectedIcon: const Icon(Icons.playlist_play),
+          label: label,
+        );
       case 'ip':
         return NavigationRailDestination(
           icon: const Icon(Icons.edit_note_outlined),
@@ -1907,6 +1926,13 @@ class _MainLayoutState extends State<_MainLayout>
         return NavigationDrawerDestination(
           icon: const Icon(Icons.leaderboard_outlined),
           selectedIcon: const Icon(Icons.leaderboard),
+          // 公开版偏好：侧栏（NavigationRail）也不显示文字，仅图标
+          label: const Text(''),
+        );
+      case 'playlists':
+        return NavigationDrawerDestination(
+          icon: const Icon(Icons.playlist_play_outlined),
+          selectedIcon: const Icon(Icons.playlist_play),
           // 公开版偏好：侧栏（NavigationRail）也不显示文字，仅图标
           label: const Text(''),
         );
@@ -2644,6 +2670,9 @@ class _MainLayoutState extends State<_MainLayout>
         break;
       case 'charts':
         page = const ChartsPage();
+        break;
+      case 'playlists':
+        page = const PlaylistSquarePage();
         break;
       case 'ip':
         page = const IpPage();

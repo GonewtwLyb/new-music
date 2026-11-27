@@ -420,15 +420,37 @@ class _FavoritesPageState extends State<FavoritesPage>
   }
 
   List<KugouPlaylistBrief> get _createdPlaylists {
-    final list = _playlists.where(_isCreated).toList();
+    final list = _effectivePlaylists.where(_isCreated).toList();
     _applySort(list, _createdManualOrder);
     return list;
   }
 
   List<KugouPlaylistBrief> get _collectedPlaylists {
-    final list = _playlists.where((p) => !_isCreated(p)).toList();
+    final list = _effectivePlaylists.where((p) => !_isCreated(p)).toList();
     _applySort(list, _collectedManualOrder);
     return list;
+  }
+
+  /// 本地收藏合成的「我喜欢」入口。
+  ///
+  /// 换源模式下收藏的歌曲只保存在本地，未登录时酷狗云歌单列表为空，
+  /// 这里补一条入口，保证「我的收藏」里能看到收藏的歌曲。
+  List<KugouPlaylistBrief> get _effectivePlaylists {
+    final favorites = context.read<FavoritesProvider>().favorites;
+    if (favorites.isEmpty) return _playlists;
+    final hasFavoriteEntry = _playlists.any(
+      (p) => p.name == '我喜欢' || p.name == '默认收藏',
+    );
+    if (hasFavoriteEntry) return _playlists;
+    return [
+      KugouPlaylistBrief(
+        id: '',
+        name: '我喜欢',
+        songCount: favorites.length,
+        type: 1,
+      ),
+      ..._playlists,
+    ];
   }
 
   /// 分组拖拽排序回调：更新内存顺序并立即持久化。
@@ -1107,11 +1129,13 @@ class _FavoritesPageState extends State<FavoritesPage>
   // ==================== 歌单Tab ====================
 
   Widget _buildPlaylistsTab() {
+    // 换源模式收藏会写入本地 FavoritesProvider，订阅后回到本页能立即刷新。
+    context.watch<FavoritesProvider>();
     if (_isLoadingPlaylists) {
       return const Center(child: M3ELoadingIndicator());
     }
 
-    if (_playlists.isEmpty) {
+    if (_effectivePlaylists.isEmpty) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,

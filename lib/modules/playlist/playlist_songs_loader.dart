@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/song.dart';
 import '../../data/repositories/favorite_lists_cache.dart';
+import '../../providers/favorites_provider.dart';
 import '../../providers/kugou_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
 import '../../sources/lx/lx_catalog.dart';
@@ -62,10 +63,17 @@ class PlaylistSongsLoader {
     bool isInMyFavorites = true,
     bool isAlbum = false,
     String? albumId,
+    bool isDefaultFavorite = false,
   }) async {
     final api = KugouApiClient();
     final isLoggedIn = api.isLoggedIn;
     final fetchListid = playlist.subscribedListId ?? playlist.listCreateListid;
+
+    // 「我喜欢」始终合并本地收藏：换源模式（TX/WY/MG 等）收藏的歌曲只存在本地，
+    // 未登录时酷狗云收藏接口为空，不能因此让用户看不到自己收藏的歌。
+    final localFavorites = isDefaultFavorite
+        ? List<Song>.of(context.read<FavoritesProvider>().favorites)
+        : const <Song>[];
 
     // 换源模式：落雪平台歌单直接由内置平台模块提供，不走酷狗接口。
     final lxRef = isAlbum ? null : parseLxRef(playlist.id, 'lxpl');
@@ -153,6 +161,16 @@ class PlaylistSongsLoader {
       if (key != null) {
         FavoriteListsCache.savePlaylistSongs(key, filtered);
       }
+    }
+    if (isDefaultFavorite) {
+      // 云收藏在前（保留服务端排序），本地收藏补齐云端尚未返回的新收藏。
+      final ids = filtered.map((song) => song.id).toSet();
+      final merged = <Song>[
+        ...filtered,
+        ...localFavorites.where((song) =>
+            !ids.contains(song.id) && song.title.isNotEmpty && song.title != '-'),
+      ];
+      return PlaylistSongsResult(merged, apiSucceeded || merged.isNotEmpty);
     }
     return PlaylistSongsResult(
       filtered,

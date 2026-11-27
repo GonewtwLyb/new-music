@@ -82,6 +82,8 @@ const Map<String, TabSourceRule> kTabSourceRules = {
   'coverflow': TabSourceRule(),
   'search': TabSourceRule(allOf: {Cap.search}),
   'charts': TabSourceRule(allOf: {Cap.rankList}),
+  // 换源模式专属歌单入口：目录由内置平台提供，不额外要求脚本能力。
+  'playlists': TabSourceRule(),
   'ip': TabSourceRule(anyOf: {Cap.featured, Cap.dailyPublic}),
   'recognition': TabSourceRule(),
   'audiobook': TabSourceRule(allOf: {Cap.audiobook}),

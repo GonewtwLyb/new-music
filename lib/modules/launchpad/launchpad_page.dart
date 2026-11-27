@@ -29,12 +29,16 @@ class LaunchPadPage extends StatefulWidget {
   final ValueChanged<String> onTabUnpinned;
   final ValueChanged<String> onTabOpened;
 
+  /// 作为二级路由页打开时为 true：顶栏按二级页惯例显示返回键（不传 tabId）。
+  final bool asRoute;
+
   const LaunchPadPage({
     super.key,
     required this.onTabSelected,
     required this.onTabEnabled,
     required this.onTabUnpinned,
     required this.onTabOpened,
+    this.asRoute = false,
   });
 
   @override
@@ -81,8 +85,15 @@ class _LaunchPadPageState extends State<LaunchPadPage> {
   @override
   Widget build(BuildContext context) {
     final tabConfig = context.watch<TabConfigProvider>();
+    // 与底部导航、主页管理共用同一可用性判据：能力不足或换源模式未登录
+    // （电台 / 一起听等）的模块不出现，避免点进去只有登录提示。
     final tabs = tabConfig.allTabs
-        .where((t) => t.id != 'user' && t.id != 'launchpad')
+        .where(
+          (t) =>
+              t.id != 'user' &&
+              t.id != 'launchpad' &&
+              tabConfig.isTabAvailable(t),
+        )
         .toList();
     final pinned =
         tabs.where((t) => !tabConfig.hiddenTabs.contains(t.id)).toList();
@@ -99,7 +110,7 @@ class _LaunchPadPageState extends State<LaunchPadPage> {
     return Scaffold(
       appBar: ScrollAwareAppBar(
         title: 'LaunchPad',
-        tabId: 'launchpad',
+        tabId: widget.asRoute ? null : 'launchpad',
         opaque: true,
         titleSpacing: sideGutter + AppSpacing.lg,
         actions: [

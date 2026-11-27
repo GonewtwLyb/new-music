@@ -10,6 +10,7 @@ import '../core/platform_capabilities.dart' show isWindowsDesktop;
 import '../core/remote/tv_menu_key_shortcuts.dart';
 import '../core/services/lyrico_editor.dart';
 import '../core/utils/app_haptics.dart';
+import '../core/services/song_download_service.dart';
 import '../core/utils/app_toast.dart';
 import '../data/models/album.dart';
 import '../data/models/song.dart';
@@ -299,6 +300,21 @@ class SongListItem extends StatelessWidget {
     );
   }
 
+  /// 下载歌曲：链接统一由 SourceManager 解析，酷狗/换源模式通用。
+  Future<void> _downloadSong() async {
+    if (SongDownloadService.isDownloading(song.id)) {
+      showToast('该歌曲正在下载中');
+      return;
+    }
+    showToast('开始下载：${song.title}', long: true);
+    final path = await SongDownloadService.download(song);
+    if (path == null) {
+      showToast('下载失败，请稍后重试', long: true);
+    } else {
+      showToast('已下载到 $path', long: true);
+    }
+  }
+
   void _showMoreMenu(BuildContext context) {
     // 「下一首播放」的菜单内收缩控制器：每次打开菜单新建一次。
     final shrinkController = SongMenuHeaderShrinkController();
@@ -367,6 +383,16 @@ class SongListItem extends StatelessWidget {
                 onTap: () {
                   Navigator.pop(ctx);
                   showAddToPlaylistDialog(context, song);
+                },
+              ),
+            if (song.isOnline)
+              MenuActionCell(
+                icon: Icons.download_outlined,
+                label: '下载',
+                active: false,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _downloadSong();
                 },
               ),
             // 内容黑名单（在线歌曲）：「不感兴趣 / 取消不感兴趣」。黑名单内容

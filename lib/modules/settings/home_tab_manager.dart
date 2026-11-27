@@ -30,6 +30,8 @@ IconData homeTabIcon(String tabId) {
       return Icons.search;
     case 'charts':
       return Icons.leaderboard;
+    case 'playlists':
+      return Icons.playlist_play;
     case 'ip':
       return Icons.edit_note;
     case 'recognition':
@@ -58,7 +60,8 @@ IconData homeTabIcon(String tabId) {
 /// 统一的主页 Tab 管理列表：拖拽排序 + 显示/隐藏（固定到底部导航栏）开关 + 重置。
 ///
 /// 设置页「主页管理」与 LaunchPad 编辑托盘共用这同一套界面与配置逻辑，
-/// 均直接读写 [TabConfigProvider.allTabs]（下标与列表 1:1，无过滤、无下标换算）。
+/// 均直接读写 [TabConfigProvider.allTabs]；展示时按 [TabConfigProvider.isTabAvailable]
+/// 过滤（能力 / 换源登录态），拖拽排序用 id 映射回 allTabs 的真实槽位。
 /// 因两者都 `watch` 同一个 Provider，任一入口修改后另一入口立即刷新；
 /// 拖拽排序、显示开关、「必显示」规则与重置行为完全一致。
 class HomeTabManagerList extends StatefulWidget {
@@ -80,14 +83,24 @@ class HomeTabManagerList extends StatefulWidget {
 }
 
 class _HomeTabManagerListState extends State<HomeTabManagerList> {
+  /// 当前模式下实际可管理的 Tab（已按能力 / 登录态过滤）。
+  List<TabItem> _availableTabs() =>
+      context.read<TabConfigProvider>().allTabs
+          .where(context.read<TabConfigProvider>().isTabAvailable)
+          .toList();
+
   /// tv: 遥控拖拽排序状态机（同播放队列口径）。非 TV 构建不接线。
   late final TvReorderController _reorder = TvReorderController(
-    itemCount: () =>
-        context.read<TabConfigProvider>().allTabs.length,
-    onReorder: (oldIndex, newIndex) =>
-        context.read<TabConfigProvider>().reorderTabs(oldIndex, newIndex),
-    labelOf: (index) =>
-        context.read<TabConfigProvider>().allTabs[index].label,
+    itemCount: () => _availableTabs().length,
+    onReorder: (oldIndex, newIndex) {
+      final config = context.read<TabConfigProvider>();
+      config.reorderTabsByIds(
+        _availableTabs().map((t) => t.id).toList(),
+        oldIndex,
+        newIndex,
+      );
+    },
+    labelOf: (index) => _availableTabs()[index].label,
     onToast: (msg, {long = false}) => showToast(msg, long: long),
   );
 
@@ -102,7 +115,9 @@ class _HomeTabManagerListState extends State<HomeTabManagerList> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final tabConfig = context.watch<TabConfigProvider>();
-    final allTabs = tabConfig.allTabs;
+    // 只列出当前模式下真正可用的 Tab：能力不满足或换源模式未登录时，
+    // 私人 FM / 频道 / 一起听等不出现，避免用户打开后又只看到登录提示。
+    final allTabs = tabConfig.allTabs.where(tabConfig.isTabAvailable).toList();
     final hiddenTabs = tabConfig.hiddenTabs;
 
     final list = M3EReorderableDismissibleList(
@@ -112,10 +127,13 @@ class _HomeTabManagerListState extends State<HomeTabManagerList> {
       itemCount: allTabs.length,
       // key 由 M3E 内部套用（KeyedSubtree），保证重排后行状态稳定
       keyBuilder: (index) => ValueKey(allTabs[index].id),
-      // 索引语义与 ReorderableListView 一致（M3E 内部已在 to > from 时补 +1），
-      // 因此 provider 侧不需要任何换算
-      onReorder: (oldIndex, newIndex) =>
-          tabConfig.reorderTabs(oldIndex, newIndex),
+      // 索引语义与 ReorderableListView 一致（M3E 内部已在 to > from 时补 +1）；
+      // 列表已过滤，故按 id 映射回 allTabs 的真实槽位再持久化。
+      onReorder: (oldIndex, newIndex) => tabConfig.reorderTabsByIds(
+        allTabs.map((t) => t.id).toList(),
+        oldIndex,
+        newIndex,
+      ),
       // 置零 M3E 卡片自身的背景/圆角/间距/内边距：行内是自带样式的 ListTile
       // 同时用 direction: none 关掉滑动（本列表只有显示/隐藏，没有删除）
       style: M3EDismissibleCardStyle(

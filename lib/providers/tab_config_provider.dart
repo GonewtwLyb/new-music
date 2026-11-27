@@ -8,6 +8,7 @@ import '../core/source/source_capabilities.dart';
 import '../core/source/source_manager.dart';
 import '../core/source/source_mode.dart';
 import '../data/repositories/settings_repository.dart';
+import '../services/kugou_api/kugou_api_client.dart';
 
 /// 主页 Tab 配置项。
 ///
@@ -75,6 +76,8 @@ const List<TabItem> kOptionalTabs = [
   TabItem(id: 'coverflow', label: '封面流'),
   TabItem(id: 'search', label: '搜索'),
   TabItem(id: 'charts', label: '排行榜'),
+  // 换源模式的独立歌单入口；酷狗模式不引入（见 TabConfigProvider._availableTabs）。
+  TabItem(id: 'playlists', label: '歌单'),
   TabItem(id: 'ip', label: '编辑精选'),
   TabItem(id: 'recognition', label: '听歌识曲'),
   TabItem(id: 'audiobook', label: '听书'),
@@ -100,6 +103,27 @@ final List<TabItem> kAllAvailableTabs = [
     (t) => t.id != 'recognition' || supportsSongRecognition,
   ),
 ];
+
+/// 换源模式下仍依赖酷狗账号才能工作的 Tab（频道/电台、私人 FM、一起听）。
+/// 未登录时点进去只会弹「请先登录」，因此从主页 / LaunchPad / 管理列表一并隐藏。
+const Set<String> kScriptLoginRequiredTabs = {
+  'fm',
+  'channel',
+  'listen_together',
+};
+
+/// 某个 Tab 在指定模式下是否可用：来源能力 ∩ 登录态。
+bool isTabAvailableIn(TabItem tab, SourceMode mode) {
+  if (!tabSupportsCaps(tab.id, SourceManager.instance.capabilities)) {
+    return false;
+  }
+  if (mode == SourceMode.script &&
+      kScriptLoginRequiredTabs.contains(tab.id) &&
+      !KugouApiClient().isLoggedIn) {
+    return false;
+  }
+  return true;
+}
 
 /// 管理主页底部导航 Tab 的显示/隐藏和排序。
 ///
@@ -128,6 +152,23 @@ class TabConfigProvider extends ChangeNotifier {
   Set<String> get hiddenTabs => _hiddenTabs;
   SourceMode get sourceMode => _mode;
 
+  /// 当前模式下可用的 Tab 全集。「歌单」是换源模式专属入口，
+  /// 酷狗模式不引入，保持原有模块列表完全不变。
+  List<TabItem> get _availableTabs => _mode == SourceMode.script
+      ? kAllAvailableTabs
+      : kAllAvailableTabs.where((t) => t.id != 'playlists').toList();
+
+  /// 该 Tab 在当前模式 / 能力 / 登录态下是否可用。
+  /// LaunchPad、主页管理、底部导航共用这一判据，避免三处口径不一致。
+  bool isTabAvailable(TabItem tab) => isTabAvailableIn(tab, _mode);
+
+  /// 当前模式下「默认可见」的 Tab：固定 Tab 之外，换源模式额外放开搜索
+  /// 与歌单，符合「搜索/歌单 → 播放」主路径。
+  bool _defaultVisible(TabItem tab) =>
+      kDefaultTabs.any((t) => t.id == tab.id) ||
+      (_mode == SourceMode.script &&
+          (tab.id == 'search' || tab.id == 'playlists'));
+
   late final Future<void> settingsReady;
 
   TabConfigProvider() {
@@ -139,6 +180,9 @@ class TabConfigProvider extends ChangeNotifier {
     _loading = true;
     try {
       await SourceManager.instance.ensureInitialized();
+      // 登录态由 Keystore/prefs 异步恢复；先等它就绪，避免启动时把
+      // 「需要登录的模块」误判为不可用而隐藏，且本会话不再自动出现。
+      await KugouApiClient().isLoggedInWhenReady();
       _mode = SourceManager.instance.mode;
 
       final order = await _repo.getTabOrder(mode: _mode.name);
@@ -163,7 +207,7 @@ class TabConfigProvider extends ChangeNotifier {
         // 按持久化顺序重排
         final ordered = <TabItem>[];
         for (final id in order) {
-          final tab = kAllAvailableTabs.where((t) => t.id == id).firstOrNull;
+          final tab = _availableTabs.where((t) => t.id == id).firstOrNull;
           if (tab != null) ordered.add(tab);
         }
         // 补充新增的 tab（版本更新可能新增 tab）。
@@ -171,10 +215,10 @@ class TabConfigProvider extends ChangeNotifier {
         // 默认 Tab 升级后保持默认显示。
         // 若用户此前主动打开过（toggleTabVisibility 会写 order 使其
         // 包含该 tab，从而不会走到这个分支），则保持可见。
-        for (final tab in kAllAvailableTabs) {
+        for (final tab in _availableTabs) {
           if (!ordered.any((t) => t.id == tab.id)) {
             ordered.add(tab);
-            if (!kDefaultTabs.any((defaultTab) => defaultTab.id == tab.id)) {
+            if (!_defaultVisible(tab)) {
               _hiddenTabs.add(tab.id);
             }
           }
@@ -182,13 +226,15 @@ class TabConfigProvider extends ChangeNotifier {
         _allTabs = ordered;
       } else {
         // 新用户：使用全部可用 Tab，可选 Tab 默认隐藏。
-        _allTabs = List.from(kAllAvailableTabs);
+        _allTabs = List.from(_availableTabs);
         _hiddenTabs = {
           for (final tab in kOptionalTabs) tab.id,
         };
-        // 换源模式默认把搜索放到首页，符合“搜索→播放”主路径。
+        // 换源模式默认把搜索与歌单放到首页，符合「搜索/歌单→播放」主路径。
         if (_mode == SourceMode.script) {
-          _hiddenTabs.remove('search');
+          _hiddenTabs
+            ..remove('search')
+            ..remove('playlists');
         }
       }
 
@@ -222,19 +268,23 @@ class TabConfigProvider extends ChangeNotifier {
     if (order != null && order.isNotEmpty) {
       final ordered = <TabItem>[];
       for (final id in order) {
-        final tab = kAllAvailableTabs.where((t) => t.id == id).firstOrNull;
+        final tab = _availableTabs.where((t) => t.id == id).firstOrNull;
         if (tab != null) ordered.add(tab);
       }
-      for (final tab in kAllAvailableTabs) {
+      for (final tab in _availableTabs) {
         if (!ordered.any((t) => t.id == tab.id)) ordered.add(tab);
       }
       _allTabs = ordered;
     } else {
-      _allTabs = List.from(kAllAvailableTabs);
+      _allTabs = List.from(_availableTabs);
       _hiddenTabs = {
         for (final tab in kOptionalTabs) tab.id,
       };
-      if (_mode == SourceMode.script) _hiddenTabs.remove('search');
+      if (_mode == SourceMode.script) {
+        _hiddenTabs
+          ..remove('search')
+          ..remove('playlists');
+      }
     }
 
     _rebuildVisible();
@@ -242,12 +292,8 @@ class TabConfigProvider extends ChangeNotifier {
   }
 
   void _rebuildVisible() {
-    final caps = SourceManager.instance.capabilities;
     _visibleTabs = _allTabs
-        .where(
-          (tab) =>
-              !_hiddenTabs.contains(tab.id) && tabSupportsCaps(tab.id, caps),
-        )
+        .where((tab) => !_hiddenTabs.contains(tab.id) && isTabAvailable(tab))
         .toList();
 
     // 安全兜底：至少保留「我的」，保证始终有设置入口。
@@ -277,9 +323,7 @@ class TabConfigProvider extends ChangeNotifier {
       // 不允许隐藏所有可移除 tab（至少保留一个可见）
       final visibleCount = _allTabs
           .where(
-            (t) =>
-                !_hiddenTabs.contains(t.id) &&
-                tabSupportsCaps(t.id, SourceManager.instance.capabilities),
+            (t) => !_hiddenTabs.contains(t.id) && isTabAvailable(t),
           )
           .length;
       if (visibleCount <= 1) return;
@@ -309,17 +353,61 @@ class TabConfigProvider extends ChangeNotifier {
     );
   }
 
-  /// 重置为默认配置（只重置当前模式）。
-  Future<void> resetToDefault() async {
-    _allTabs = List.from(kAllAvailableTabs);
-    _hiddenTabs = {
-      for (final t in kOptionalTabs) t.id,
-    };
-    if (_mode == SourceMode.script) _hiddenTabs.remove('search');
+  /// 按「过滤后列表」重排：部分 Tab 因能力/登录态被过滤时，
+  /// UI 上的下标与 [_allTabs] 不一致，用 id 映射回真实位置。
+  Future<void> reorderTabsByIds(
+    List<String> visibleIds,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    if (oldIndex < 0 || oldIndex >= visibleIds.length) return;
+    if (newIndex < 0 || newIndex > visibleIds.length) return;
+
+    final reordered = List<String>.of(visibleIds);
+    final movedId = reordered.removeAt(oldIndex);
+    final adjustedIndex = (newIndex > oldIndex ? newIndex - 1 : newIndex)
+        .clamp(0, reordered.length);
+    reordered.insert(adjustedIndex, movedId);
+
+    // 把重排后的可见顺序填回 [_allTabs] 里原本属于可见 Tab 的槽位，
+    // 被过滤掉的 Tab 保持在原位置不动。
+    final byId = {for (final t in _allTabs) t.id: t};
+    final visible = visibleIds.toSet();
+    final rebuilt = <TabItem>[];
+    var cursor = 0;
+    for (final tab in _allTabs) {
+      if (visible.contains(tab.id)) {
+        rebuilt.add(byId[reordered[cursor]]!);
+        cursor++;
+      } else {
+        rebuilt.add(tab);
+      }
+    }
+    _allTabs = rebuilt;
+
     _rebuildVisible();
     notifyListeners();
     await _repo.setTabOrder(
-      kAllAvailableTabs.map((t) => t.id).toList(),
+      _allTabs.map((t) => t.id).toList(),
+      mode: _mode.name,
+    );
+  }
+
+  /// 重置为默认配置（只重置当前模式）。
+  Future<void> resetToDefault() async {
+    _allTabs = List.from(_availableTabs);
+    _hiddenTabs = {
+      for (final t in kOptionalTabs) t.id,
+    };
+    if (_mode == SourceMode.script) {
+      _hiddenTabs
+        ..remove('search')
+        ..remove('playlists');
+    }
+    _rebuildVisible();
+    notifyListeners();
+    await _repo.setTabOrder(
+      _availableTabs.map((t) => t.id).toList(),
       mode: _mode.name,
     );
     await _repo.setHiddenTabs(_hiddenTabs, mode: _mode.name);

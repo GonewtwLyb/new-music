@@ -1199,6 +1199,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
         isInMyFavorites: widget.isInMyFavorites,
         isAlbum: widget.isAlbum,
         albumId: widget.albumGlobalCollectionId,
+        isDefaultFavorite: widget.isDefaultFavorite,
       );
       if (!mounted) return;
       final all = result.songs;
