@@ -708,7 +708,20 @@ const String kUserApiPreloadScript = r'''
   function makeResponse(res) {
     const bytes = res.bodyBase64 ? b64ToBytes(res.bodyBase64) : new Uint8Array(0);
     const text = bytesToUtf8(bytes);
-    const body = res.binary ? bytes : text;
+    // 对齐落雪宿主：可解析的 JSON 响应直接放进 resp.body（脚本普遍直接读
+    // body.code / body.data），解析失败才保留原始字符串。
+    // 之前一直返回字符串，导致 `body.code` 恒为 undefined，
+    // 大量音源在 `isNaN(Number(body.code))` 处直接抛 "unknow error"。
+    let body;
+    if (res.binary) {
+      body = makeBuffer(bytes);
+    } else {
+      try {
+        body = JSON.parse(text);
+      } catch (e) {
+        body = text;
+      }
+    }
     return {
       statusCode: res.status || 0,
       statusMessage: res.statusMessage || '',
@@ -720,7 +733,7 @@ const String kUserApiPreloadScript = r'''
         return text;
       },
       json: function () {
-        return JSON.parse(text);
+        return res.binary ? JSON.parse(text) : body;
       },
       arrayBuffer: function () {
         return bytes.buffer;
@@ -732,6 +745,27 @@ const String kUserApiPreloadScript = r'''
     const opts = options || {};
     let body = opts.body;
     let headers = opts.headers || {};
+    // 对齐落雪宿主：默认补 UA / Accept（不少音源接口会校验 UA，
+    // 缺省会拿到风控页/空响应），脚本显式传入的同名头优先。
+    headers = Object.assign(
+      {
+        Accept: 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36'
+      },
+      headers
+    );
+    // 落雪约定：content-type 为 json 时，body 传对象会自动序列化。
+    if (
+      body != null &&
+      typeof body === 'object' &&
+      !(body instanceof Uint8Array) &&
+      !(body instanceof ArrayBuffer) &&
+      !Array.isArray(body)
+    ) {
+      const ct = String(headers['content-type'] || headers['Content-Type'] || '');
+      if (ct.indexOf('json') >= 0) body = JSON.stringify(body);
+    }
     if (body == null && opts.form && typeof opts.form === 'object') {
       body = Object.keys(opts.form)
         .map(function (key) {
@@ -872,7 +906,8 @@ const String kUserApiPreloadScript = r'''
     }
   };
 
-  // LX 的 request：callback(err, resp, body)，resp.body 为字符串。
+  // LX 的 request：callback(err, resp, body)。与落雪宿主一致，非 binary 响应
+  // 若可解析为 JSON，resp.body 就是对象（不是字符串）。
   function lxRequest(url, options, callback) {
     const opts = options || {};
     let headers = {};

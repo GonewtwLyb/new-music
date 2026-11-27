@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 
 /// Dart 侧 user-api 桥。
 ///
@@ -55,6 +56,7 @@ class UserApiBridge {
       milliseconds: (payload['timeout'] as num?)?.toInt() ?? 20000,
     );
 
+    debugPrint('[UserApi] http $method $url');
     final request = await _client.openUrl(method, Uri.parse(url));
     request.followRedirects = true;
     request.maxRedirects = 8;
@@ -94,6 +96,16 @@ class UserApiBridge {
     response.headers.forEach((name, values) {
       responseHeaders[name] = values.join(',');
     });
+
+    debugPrint(
+      '[UserApi] http $method $url -> ${response.statusCode} ${bytes.length}B',
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final preview = utf8
+          .decode(bytes.take(200).toList(), allowMalformed: true)
+          .replaceAll(RegExp(r'\s+'), ' ');
+      debugPrint('[UserApi] http 非 2xx 响应: $preview');
+    }
 
     return {
       'status': response.statusCode,

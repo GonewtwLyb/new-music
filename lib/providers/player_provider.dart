@@ -1037,9 +1037,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool get isResolvingUrl => _isResolvingUrl;
   String? get resolveError => _resolveError;
   String? get resolveErrorForDisplay {
-    // 换源（脚本音源）失败保持静默（对齐落雪）：不投放「无法获取播放链接，请重试」
+    // 换源模式/脚本音源失败保持静默（对齐落雪）：不投放「无法获取播放链接，请重试」
     // 提示条与重试按钮，失败原因只进诊断日志；后台自愈仍照常进行。
-    if (_currentSong?.isScriptSong ?? false) return null;
+    if (_isSilentFailure(_currentSong)) return null;
     // 网络类失败已进入自愈会话：不投放常驻错误条（自动重试 / 等待网络恢复），
     // 预算耗尽也只 toast（见 [_failResolution]），不留需要点击的重试控件。
     if (_networkRecoverySongId != null &&
@@ -1067,6 +1067,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (song?.isLongAudio ?? false) return '该章节为 听书VIP单独付费内容';
     return '无法获取播放链接';
   }
+
+  /// 失败是否按「换源静默」处理（对齐落雪：不弹窗、不提示条、默认不切歌）。
+  ///
+  /// 判定依据是当前音源模式，而不是歌曲 platform：换源模式下「发现/每日推荐」
+  /// 仍会返回酷狗歌曲，若只看 platform 会误走酷狗模式的弹窗 + 自动连跳逻辑。
+  bool _isSilentFailure(Song? song) =>
+      SourceManager.instance.isScriptMode || (song?.isScriptSong ?? false);
 
   /// 清空解析失败态（含网络自愈会话）——新一轮播放/切歌开始时调用。
   void _clearResolveError() {
@@ -1132,8 +1139,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _engageNetworkRecovery(Song song) {
     _networkRecoverySongId = song.id;
     if (!_lastHasNetwork) {
-      // 换源歌曲静默等待网络恢复，不弹「请检查网络」toast。
-      if (!_networkFailureToasted && !_isDisposed && !song.isScriptSong) {
+      // 换源模式/换源歌曲静默等待网络恢复，不弹「请检查网络」toast。
+      if (!_networkFailureToasted && !_isDisposed && !_isSilentFailure(song)) {
         _networkFailureToasted = true;
         showToast(
           safePlaybackErrorMessage('播放失败，请检查网络') ?? '播放失败，请检查网络',
@@ -1908,9 +1915,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (!_failedRecoveryBudget.tryConsume(song.id)) {
       // 前台自愈预算耗尽：不再自动重试，也不再投放常驻错误条——只 toast
       // 一次；用户再次点播或网络恢复事件会开启新的恢复窗口。
-      // 换源歌曲预算耗尽也静默停住，不弹失败 toast（对齐落雪）。
+      // 换源模式/换源歌曲预算耗尽也静默停住，不弹失败 toast（对齐落雪）。
       if (!_isAppBackgrounded &&
-          !song.isScriptSong &&
+          !_isSilentFailure(song) &&
           _networkRecoverySongId == song.id &&
           !_networkFailureToasted) {
         _networkFailureToasted = true;
@@ -7485,9 +7492,10 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     Song failedSong, {
     required bool autoPlay,
   }) async {
-    // 换源（脚本音源）参照落雪的静默处理：失败只记诊断日志，不弹「歌曲无法播放」
+    // 换源模式参照落雪的静默处理：失败只记诊断日志，不弹「歌曲无法播放」
     // 窗；用户开启「播放失败自动切歌」时才按上限连续跳过，否则停在当前歌曲。
-    if (failedSong.isScriptSong) {
+    // 注意用音源模式判定，而不是歌曲 platform：换源模式下的酷狗歌曲同样适用。
+    if (_isSilentFailure(failedSong)) {
       final canSkip = _playlist.length > 1 && !failedSong.isLongAudio;
       final skipEnabled =
           canSkip && SettingsRepository.skipOnPlaybackError.value;
