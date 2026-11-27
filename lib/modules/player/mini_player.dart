@@ -13,6 +13,7 @@ import '../../core/layout/display_space.dart';
 import '../../core/layout/responsive_layout.dart';
 import '../../core/layout/tv_player_bar_focus_bridge.dart';
 import '../../core/layout/ui_density.dart';
+import '../../core/source/source_manager.dart';
 import '../../core/theme/app_dimens.dart';
 import '../../core/theme/motion_constants.dart';
 import '../../core/utils/app_haptics.dart';
@@ -1164,6 +1165,14 @@ class _MiniPlayerState extends State<MiniPlayer>
                                   song: currentSong,
                                   titleStyle: miniTitleStyle,
                                   subtitleStyle: miniSubtitleStyle,
+                                  // 取链较慢时在歌名下方给出获取过程提示，
+                                  // 取到地址后自动恢复显示歌手。
+                                  // 仅换源模式：酷狗模式的取链窗口保持原样。
+                                  subtitleText:
+                                      SourceManager.instance.isScriptMode &&
+                                          playerProvider.isResolvingUrl
+                                      ? '正在获取播放链接…'
+                                      : null,
                                 ),
                               ),
                             ],

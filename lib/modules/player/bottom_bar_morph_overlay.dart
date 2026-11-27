@@ -593,11 +593,17 @@ class PlayerBarText extends StatelessWidget {
     this.textAlign,
     this.lineAlignment,
     this.miniLineAlign = Alignment.centerLeft,
+    this.subtitleText,
   });
 
   final Song song;
   final TextStyle? titleStyle;
   final TextStyle? subtitleStyle;
+
+  /// 副标题临时覆盖（如换源模式「正在获取播放链接…」）。
+  ///
+  /// 缺省 null 时仍显示 [Song.artist]，其它形态逐像素不变。
+  final String? subtitleText;
 
   /// 块内两行的横向对齐（常驻条 `start`、胶囊 `center`）。[lineAlignment] 非空时忽略。
   final CrossAxisAlignment crossAxisAlignment;
@@ -646,6 +652,7 @@ class PlayerBarText extends StatelessWidget {
     final textWidthBasis = lineAlign == null
         ? TextWidthBasis.parent
         : TextWidthBasis.longestLine;
+    final subtitle = subtitleText ?? song.artist;
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       // stretch 让每行占满容器宽，行级 Align 才有可摆位的余量；两端真身
@@ -666,7 +673,7 @@ class PlayerBarText extends StatelessWidget {
         ),
         line(
           Text(
-            song.artist,
+            subtitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: textAlign,
@@ -679,7 +686,7 @@ class PlayerBarText extends StatelessWidget {
     // 探针包在文字块外层：上报本块的屏幕矩形作为形变起点（与两端同源）。
     return MiniPlayerTextSlot(
       title: song.displayName,
-      subtitle: song.artist,
+      subtitle: subtitle,
       titleStyle: titleStyle,
       subtitleStyle: subtitleStyle,
       lineAlign: miniLineAlign,

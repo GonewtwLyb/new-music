@@ -24,4 +24,17 @@
              表现为官方 MV 能播、饭拍黑屏。只放开该 CDN 子域，不放开整条 tencentmusic.com。 -->
         <domain includeSubdomains="true">stream.tencentmusic.com</domain>
     </domain-config>
+    <!-- 换源模式（落雪 LX 脚本，kw/kg/tx/wy/mg）返回的媒体直链多为 HTTP 明文
+         短时效签名地址（如 other-lv.kuwo.cn、ws.stream.qqmusic.qq.com、
+         m701.music.126.net、freetyst.nf.migu.cn）。不放行会抛
+         CleartextNotPermittedException → 表现为「已获取到 url 但播放失败」。
+         仅放开各平台媒体 CDN 域，其余明文入口仍保持禁止。 -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">kuwo.cn</domain>
+        <domain includeSubdomains="true">qqmusic.qq.com</domain>
+        <domain includeSubdomains="true">tc.qq.com</domain>
+        <domain includeSubdomains="true">126.net</domain>
+        <domain includeSubdomains="true">music.163.com</domain>
+        <domain includeSubdomains="true">migu.cn</domain>
+    </domain-config>
 </network-security-config>

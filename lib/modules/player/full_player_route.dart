@@ -16,6 +16,7 @@ import '../../providers/car_mode_provider.dart';
 import '../../utils/landscape_immersive.dart';
 import 'full_player.dart';
 import 'full_player_am.dart';
+import 'full_player_netease.dart';
 import 'player_cover_morph.dart';
 import 'player_morph_scene.dart';
 import 'player_panel_frame.dart';
@@ -492,7 +493,9 @@ DraggablePlayerRoute<void> fullPlayerRoute(
     ),
     lightweightDesktopEntry: context.read<ThemeProvider>().useAmStylePlayer,
     builder: (_) => Consumer<ThemeProvider>(
-      builder: (context, theme, _) => theme.useAmStylePlayer
+      builder: (context, theme, _) => theme.useNeteaseStylePlayer
+          ? const NeteaseStyleFullPlayer()
+          : theme.useAmStylePlayer
           ? const AmStyleFullPlayer()
           : const FullPlayer(),
     ),

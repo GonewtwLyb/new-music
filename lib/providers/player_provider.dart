@@ -402,6 +402,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   double _volume = 1.0;
   double _speed = 1.0;
   bool _isResolvingUrl = false;
+  /// 连续播放失败自动切歌计数：达到设置上限后停止自动跳过。
+  int _consecutiveFailureSkips = 0;
   int? _manualRetryRequest;
   String? _resolveError;
   // 网络恢复/前后台事件合并为同一当前歌曲恢复任务。
@@ -2587,7 +2589,11 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
         debugPrint('[PlayerState] playingStream → $isPlaying');
         _isPlaying = isPlaying;
         // 平台真的开始播了：收掉「等待起播」提示（本监听随后就会 notifyListeners）。
-        if (isPlaying) _clearPlayStartWatch();
+        if (isPlaying) {
+          _clearPlayStartWatch();
+          // 有一首真正播出来了：连续失败自动切歌计数归零。
+          _consecutiveFailureSkips = 0;
+        }
         _syncIdleKeepaliveStopTimer();
         _updatePlaybackDiagnosticSampling(isPlaying);
         WakelockService.instance.setSongPlaying(isPlaying);
@@ -4581,31 +4587,37 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           _isResolvingUrl = false;
           notifyListeners();
 
+          // 换源在线播放成功：把最新可播地址回写本地历史。
+          // 地址过期时下次播放仍会向脚本音源重新请求，「最近播放 › 在线」
+          // 只需要记录歌曲 / 平台 / 当次链接即可复用。
+          if (resolvedSong.isScriptSong) {
+            // ignore: discarded_futures
+            HistoryRepository().replaceHistoryEntry(resolvedSong);
+          }
+
           if (_audioService != null) {
             await _setUrlAndPlay(result.url, playbackRequest: playbackRequest);
           }
         } else {
           _isResolvingUrl = false;
           // 网络/API 类失败已转后台自愈（自动重试 / 网络恢复后续播）：
-          // 不弹「歌曲无法播放」窗、不自动跳下一首，由自愈会话决定去留。
+          // 自愈期间不弹窗、也不计入连续失败切歌。
           final recovering =
               _failResolution(_currentSong, _resolveErrorText(_currentSong));
           notifyListeners();
           if (!recovering) {
-            final failedSong = _currentSong!;
-            // 先弹窗提示，随即切到下一首（不阻塞）
-            _showUnplayableSongDialog(failedSong);
-            // 听书付费章节失败不自动跳下一曲：整专辑大概率连续付费，
-            // 自动切会疯狂刷日志且无意义，由用户手动选择。
-            if (_playlist.length > 1 && !failedSong.isLongAudio) {
-              await next(autoPlay: true);
-            }
+            // 默认不自动切歌；设置里开启后按上限连续跳过。
+            await _handlePlaybackFailure(_currentSong!, autoPlay: true);
           }
         }
       } catch (e) {
         _isResolvingUrl = false;
-        _failResolution(_currentSong, e.toString());
+        // 脚本抛异常同样按一次播放失败处置（默认停在当前歌曲）
+        final recovering = _failResolution(_currentSong, e.toString());
         notifyListeners();
+        if (!recovering) {
+          await _handlePlaybackFailure(song, autoPlay: true);
+        }
       }
 
       _prefetchNextSongs(_currentIndex);
@@ -4725,6 +4737,14 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           _isResolvingUrl = false;
           notifyListeners();
 
+          // 换源在线播放成功：把最新可播地址回写本地历史。
+          // 地址过期时下次播放仍会向脚本音源重新请求，「最近播放 › 在线」
+          // 只需要记录歌曲 / 平台 / 当次链接即可复用。
+          if (resolvedSong.isScriptSong) {
+            // ignore: discarded_futures
+            HistoryRepository().replaceHistoryEntry(resolvedSong);
+          }
+
           if (_audioService != null) {
             await _setUrlAndPlay(result.url, playbackRequest: playbackRequest);
           }
@@ -4737,26 +4757,24 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           );
         } else {
           _isResolvingUrl = false;
-          // 网络/API 类失败转后台自愈：不弹「歌曲无法播放」窗、不自动跳下一首。
+          // 网络/API 类失败转后台自愈，自愈期间不弹窗、不计入连续失败切歌。
           final recovering =
               _failResolution(_currentSong, _resolveErrorText(_currentSong));
           notifyListeners();
           if (!recovering) {
-            final failedSong = _currentSong!;
-            // 先弹窗提示，随即切到下一首（不阻塞）
-            _showUnplayableSongDialog(failedSong);
-            // 听书付费章节失败不自动跳下一曲：整专辑大概率连续付费，
-            // 自动切会疯狂刷日志且无意义，由用户手动选择。
-            if (_playlist.length > 1 && !failedSong.isLongAudio) {
-              await next(autoPlay: true);
-            }
+            // 默认不自动切歌；设置里开启后按上限连续跳过。
+            await _handlePlaybackFailure(_currentSong!, autoPlay: true);
           }
         }
       }
     } catch (e) {
       _isResolvingUrl = false;
-      _failResolution(_currentSong, e.toString());
+      // 脚本抛异常同样按一次播放失败处置（默认停在当前歌曲）
+      final recovering = _failResolution(_currentSong, e.toString());
       notifyListeners();
+      if (!recovering && _currentSong != null) {
+        await _handlePlaybackFailure(_currentSong!, autoPlay: true);
+      }
     }
 
     _prefetchNextSongs(_currentIndex);
@@ -5999,6 +6017,12 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             final resolvedSong = _currentSong!.copyWith(url: result.url);
             _currentSong = resolvedSong;
             _playlist[_currentIndex] = resolvedSong;
+            // 换源在线播放成功：把最新可播地址回写本地历史
+            // （「最近播放 › 在线」记录歌曲 / 平台 / 当次链接）。
+            if (resolvedSong.isScriptSong) {
+              // ignore: discarded_futures
+              HistoryRepository().replaceHistoryEntry(resolvedSong);
+            }
             // 可选扩展：播放源开始后回调（默认关闭）
             PlayerProvider.onPlaybackSourceStarted?.call(
               _currentSong!,
@@ -6404,13 +6428,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       final recovering =
           _failResolution(_currentSong, _resolveErrorText(_currentSong));
       if (!recovering) {
-        final failedSong = _currentSong!;
-        _showUnplayableSongDialog(failedSong);
-        // 听书付费章节失败不自动跳下一曲：整专辑大概率连续付费，
-        // 自动切会疯狂刷日志且无意义，由用户手动选择。
-        if (_playlist.length > 1 && !failedSong.isLongAudio) {
-          await next(autoPlay: autoPlay);
-        }
+        // 默认不自动切歌；设置里开启后按上限连续跳过。
+        await _handlePlaybackFailure(_currentSong!, autoPlay: autoPlay);
       }
     }
   }
@@ -7444,6 +7463,41 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _updateNotification();
   }
 
+  /// 播放失败后的统一处置。
+  ///
+  /// 默认只在当前歌曲停下（弹窗提示，不自动切歌）；用户在设置里开启
+  /// 「播放失败自动切歌」后，才按 [SettingsRepository.skipOnPlaybackErrorMax]
+  /// 的上限连续跳过，避免网络/音源异常时一口气跳完整队列。
+  Future<void> _handlePlaybackFailure(
+    Song failedSong, {
+    required bool autoPlay,
+  }) async {
+    // 酷狗模式保持既有行为（弹窗后按播放列表自动下一首），
+    // 新策略只作用于换源（脚本音源）播放。
+    if (!failedSong.isScriptSong) {
+      _showUnplayableSongDialog(failedSong);
+      if (_playlist.length > 1 && !failedSong.isLongAudio) {
+        await next(autoPlay: autoPlay);
+      }
+      return;
+    }
+    final canSkip = _playlist.length > 1 && !failedSong.isLongAudio;
+    final skipEnabled = canSkip && SettingsRepository.skipOnPlaybackError.value;
+    final maxSkip = SettingsRepository.skipOnPlaybackErrorMax.value;
+    final willSkip = skipEnabled && _consecutiveFailureSkips < maxSkip;
+    if (!willSkip) {
+      // 停在当前歌曲时才弹窗：自动切歌路径不弹，否则连续跳过会堆叠多个对话框
+      _showUnplayableSongDialog(failedSong);
+      if (_consecutiveFailureSkips >= maxSkip) {
+        // 达到上限后归零，下一次手动播放重新计数
+        _consecutiveFailureSkips = 0;
+      }
+      return;
+    }
+    _consecutiveFailureSkips++;
+    await next(autoPlay: autoPlay);
+  }
+
   /// 手动选歌无法播放时，弹出提示对话框（提供查看 MV 和评论的入口）。
   /// 通过 [appNavigatorKey] 获取全局 context，不依赖具体 widget 重建。
   void _showUnplayableSongDialog(Song song) {
@@ -7453,7 +7507,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       context: ctx,
       builder: (dialogCtx) => AlertDialog(
         title: const Text('歌曲无法播放'),
-        content: Text('「${song.displayName}」暂时无法播放，将切换到下一首'),
+        content: Text('「${song.displayName}」暂时无法播放，请检查网络或稍后重试'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogCtx),

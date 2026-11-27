@@ -63,6 +63,7 @@ import 'main.dart'
         finishWindowsAppExit,
         handleShortcut,
         pendingShortcutType,
+        shortcutPageRequest,
         shortcutTabRequest;
 import 'modules/discover/discover_page.dart';
 import 'modules/mcp/mcp_app_features.dart';
@@ -2167,6 +2168,8 @@ class _MainLayoutState extends State<_MainLayout>
     WidgetsBinding.instance.addObserver(this);
     // 监听 shortcut 入口的 tab 切换请求（来自 main.dart 的 handleShortcut）
     shortcutTabRequest.addListener(_handleShortcutTabRequest);
+    // 监听「强制以二级页面打开指定 tab」请求（「我的」页快捷入口等）
+    shortcutPageRequest.addListener(_handleShortcutPageRequest);
     // 监听外部音频打开请求（文件管理器「用其他应用打开」）
     externalMediaRequest.addListener(_handleExternalMediaRequest);
     // 冷启动：请求可能先于 _MainLayout 挂载到达（用户协议 / 引导页期间），
@@ -2293,6 +2296,7 @@ class _MainLayoutState extends State<_MainLayout>
       _onNavBarScrollCollapseChanged,
     );
     shortcutTabRequest.removeListener(_handleShortcutTabRequest);
+    shortcutPageRequest.removeListener(_handleShortcutPageRequest);
     externalMediaRequest.removeListener(_handleExternalMediaRequest);
     WidgetsBinding.instance.removeObserver(this);
     // 若 App 销毁时仍处于封面流沉浸，恢复系统栏（edgeToEdge，与主界面一致）
@@ -2531,6 +2535,17 @@ class _MainLayoutState extends State<_MainLayout>
     } else {
       _openTabAsPage(tabId);
     }
+  }
+
+  /// 消费「强制以二级页面打开指定 tab」请求。
+  ///
+  /// 与 [_handleShortcutTabRequest] 不同：这里不判断可见性，一律 push 成二级页，
+  /// 让手势/系统返回回到进入前的页面（「我的」页快捷入口依赖这一点）。
+  void _handleShortcutPageRequest() {
+    final tabId = shortcutPageRequest.value;
+    if (tabId == null || tabId.isEmpty) return;
+    shortcutPageRequest.value = null;
+    _openTabAsPage(tabId);
   }
 
   /// 消费文件管理器「用其他应用打开」的音频请求：

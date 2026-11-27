@@ -1,4 +1,5 @@
 import '../../core/layout/page_layout.dart';
+import '../../core/source/source_manager.dart';
 import '../../core/theme/app_dimens.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:m3e_core/m3e_core.dart';
@@ -48,6 +49,10 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
   Map<String, int> _localPlayCounts = const {};
   bool _localLoading = true;
 
+  // ---- 在线列表（换源模式：HistoryRepository 中的在线歌曲）----
+  List<Song> _onlineSongs = [];
+  Map<String, int> _onlineLastPlayTimes = const {};
+
   /// 多选编辑模式（仅本地 Tab；与播放列表页/歌单页同一套心智模型）：
   /// 进入后顶栏变为「✕ / 已选 N 首 / 全选 / 删除」，歌曲项显示圆形复选框。
   bool _editMode = false;
@@ -80,13 +85,17 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
     final results = await Future.wait([
       repo.getHistory(),
       repo.getPlayCounts(),
+      repo.getLastPlayTimestamps(),
     ]);
     if (!mounted) return;
     setState(() {
-      // 本地 Tab 仅显示本地歌曲（在线歌曲的播放记录统一走云端历史）
+      // 本地 Tab 仅显示本地歌曲（在线歌曲的播放记录统一走云端历史；
+      // 换源模式下在线记录走「在线」Tab，见 _onlineSongs）
       final all = results[0] as List<Song>;
       _localSongs = all.where((s) => !s.isOnline).toList();
+      _onlineSongs = all.where((s) => s.isOnline).toList();
       _localPlayCounts = results[1] as Map<String, int>;
+      _onlineLastPlayTimes = results[2] as Map<String, int>;
       _localLoading = false;
     });
   }
@@ -101,6 +110,9 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
     });
     if (index == 1) {
       // 每次切回本地都重读：期间可能有新的本地歌曲播放记录
+      _loadLocalHistory();
+    } else if (index == 0) {
+      // 换源模式下「在线」Tab 读本地仓库，同样需要进页刷新
       _loadLocalHistory();
     }
   }
@@ -176,6 +188,7 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
         // 在 builder 内计算：筛选状态变化时重新过滤（build 外计算会被闭包捕获旧值）
         final displaySongs = _displayLocalSongs;
         final editingLocal = _editMode && _source == 1;
+        final scriptMode = context.watch<SourceManager>().isScriptMode;
         final allSelected =
             displaySongs.isNotEmpty &&
             _selectedIds.length == displaySongs.length;
@@ -198,9 +211,12 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: M3EToggleButtonGroup(
-              actions: const [
-                M3EToggleButtonGroupAction(label: Text('云端历史')),
-                M3EToggleButtonGroupAction(label: Text('本地歌曲')),
+              actions: [
+                M3EToggleButtonGroupAction(
+                  // 换源模式没有酷狗云端历史，改为本机的在线播放记录
+                  label: Text(scriptMode ? '在线' : '云端历史'),
+                ),
+                const M3EToggleButtonGroupAction(label: Text('本地歌曲')),
               ],
               selectedIndex: _source,
               onSelectedIndexChanged: (index) {
@@ -248,7 +264,9 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
       ),
       body: ContentWidth(
             child: SecondaryMiniPlayerHost(
-              child: _source == 0 ? _buildCloudBody() : _buildLocalBody(displaySongs),
+              child: _source == 0
+                  ? (scriptMode ? _buildOnlineBody() : _buildCloudBody())
+                  : _buildLocalBody(displaySongs),
             ),
         ),
         );
@@ -457,10 +475,89 @@ class _PlayHistoryPageState extends State<PlayHistoryPage> {
     );
   }
 
+  // ---- 在线 Tab（换源模式）----
+
+  /// 换源模式的在线播放记录：歌曲 + 平台 + 当次可播链接（存于 Song.url）。
+  ///
+  /// 链接多为短时效签名地址：这里只作展示，真正播放时会走
+  /// [PlayerProvider.playOnlinePlaylist]，由脚本音源重新取链。
+  Widget _buildOnlineBody() {
+    if (_localLoading) {
+      return const Center(child: M3ELoadingIndicator());
+    }
+    if (_onlineSongs.isEmpty) return _buildOnlineEmpty();
+    return Column(
+      children: [
+        _buildHeader(_onlineSongs),
+        Expanded(
+          child: Md3PullToRefresh(
+            onRefresh: _loadLocalHistory,
+            child: ListView.builder(
+              physics: const AlwaysScrollableScrollPhysics(),
+              itemCount: _onlineSongs.length,
+              itemBuilder: (context, index) {
+                final song = _onlineSongs[index];
+                final playedAt = _onlineLastPlayTimes[song.id];
+                final cs = Theme.of(context).colorScheme;
+                return Row(
+                  children: [
+                    Expanded(
+                      child: SongListItem(
+                        song: song,
+                        onTap: () {
+                          context.read<PlayerProvider>().playOnlinePlaylist(
+                            _onlineSongs,
+                            index,
+                          );
+                        },
+                        onMoreTap: () {},
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Text(
+                        _onlineTrailingText(song, playedAt),
+                        style: Theme.of(context).textTheme.labelSmall
+                            ?.copyWith(
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                            ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _onlineTrailingText(Song song, int? playedAtSec) {
+    final platform = _platformLabel(song);
+    if (playedAtSec == null) return platform;
+    return '$platform · ${_relativeTimeText(playedAtSec)}';
+  }
+
+  String _platformLabel(Song song) => switch (song.platform) {
+        'kw' || 'kuwo' => '酷我',
+        'kg' || 'kugou' => '酷狗',
+        'tx' || 'qq' => 'QQ',
+        'wy' || 'netease' => '网易',
+        'mg' || 'migu' => '咪咕',
+        final other => other ?? '在线',
+      };
+
+  Widget _buildOnlineEmpty() => const AppEmptyState(
+        icon: Icons.queue_music,
+        title: '暂无在线播放记录',
+        subtitle: '换源模式播放在线歌曲后会记录在这里（含平台与播放链接）',
+      );
+
   Widget _buildLocalEmpty() => const AppEmptyState(
         icon: Icons.library_music_outlined,
         title: '暂无本地歌曲播放记录',
-        subtitle: '在线歌曲的播放记录请查看「云端历史」',
+        subtitle: '在线歌曲的播放记录请查看「在线 / 云端历史」',
       );
 
   Widget _buildErrorRetry({

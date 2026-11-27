@@ -906,6 +906,44 @@ class SettingsRepository {
     await prefs.setBool(_keyAccompanyFeatureEnabled, v);
   }
 
+  // ===== 播放失败策略 =====
+
+  /// 播放失败时是否自动切歌（默认关闭：停在当前歌曲，避免连续跳歌）。
+  static final ValueNotifier<bool> skipOnPlaybackError =
+      ValueNotifier<bool>(false);
+
+  /// 连续失败时最多自动切歌的曲目数（默认 3，范围 1-10）。
+  static final ValueNotifier<int> skipOnPlaybackErrorMax =
+      ValueNotifier<int>(3);
+
+  Future<bool> getSkipOnPlaybackError() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getBool('settings_skip_on_playback_error') ?? false;
+    skipOnPlaybackError.value = v;
+    return v;
+  }
+
+  Future<void> setSkipOnPlaybackError(bool v) async {
+    skipOnPlaybackError.value = v;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('settings_skip_on_playback_error', v);
+  }
+
+  Future<int> getSkipOnPlaybackErrorMax() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = (prefs.getInt('settings_skip_on_playback_error_max') ?? 3)
+        .clamp(1, 10);
+    skipOnPlaybackErrorMax.value = v;
+    return v;
+  }
+
+  Future<void> setSkipOnPlaybackErrorMax(int v) async {
+    final clamped = v.clamp(1, 10);
+    skipOnPlaybackErrorMax.value = clamped;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('settings_skip_on_playback_error_max', clamped);
+  }
+
   // ===== 桌面歌词配置 =====
 
   Future<double> getDesktopLyricFontSize() async {

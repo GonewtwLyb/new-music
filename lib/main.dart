@@ -56,6 +56,14 @@ String? pendingShortcutType;
 /// _MainLayout 在 initState 中监听此 notifier，收到非 null 值后处理并清空。
 final ValueNotifier<String?> shortcutTabRequest = ValueNotifier<String?>(null);
 
+/// 强制以「二级页面」打开指定 tab（不切换主 Tab）。
+///
+/// 与 [shortcutTabRequest] 的区别：无论目标 tab 是否可见，都 push 到当前 Tab
+/// 的中央栈里，因此手势/系统返回会回到进入前的页面。
+/// 「我的」页的快捷入口（歌单广场/排行榜等）走这个入口，
+/// 避免切主 Tab 后返回回不到「我的」。
+final ValueNotifier<String?> shortcutPageRequest = ValueNotifier<String?>(null);
+
 const MethodChannel _windowsTrayChannel = MethodChannel('md3music/window_tray');
 bool _windowsExitInProgress = false;
 
@@ -380,6 +388,10 @@ Future<void> _restoreLyricPushPref() async {
     }
     // 伴唱功能开关：默认关闭，关闭时播放页不显示伴唱入口
     await settings.getAccompanyFeatureEnabled();
+
+    // 播放失败策略：默认不自动切歌；开启后按上限连续跳过。
+    await settings.getSkipOnPlaybackError();
+    await settings.getSkipOnPlaybackErrorMax();
 
     // 蓝牙歌词（独立开关）
     final btLyricEnabled = await settings.getBluetoothLyricEnabled();

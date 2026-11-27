@@ -230,6 +230,8 @@ class _SettingsPageState extends State<SettingsPage>
   bool _useCoverSeedColor = false;
   // Apple Music 风格播放页开关（默认关闭，开启后用 AM 风格 FullPlayer）
   bool _useAmStylePlayer = false;
+  /// 网易云风格播放页（黑胶唱片 + 唱针 + 歌词页）。
+  bool _useNeteaseStylePlayer = false;
   bool _useGaussianBlur = false;
   bool _useArtistPhotoBackground = false;
   int _artistPhotoInterval = 15;
@@ -389,6 +391,9 @@ class _SettingsPageState extends State<SettingsPage>
   bool _disableSystemAudioEffects = false;
   // 暂停淡入淡出开关
   bool _pauseFadeEnabled = false;
+  // 播放失败是否自动切歌（默认关闭），以及最多连续切歌多少首
+  bool _skipOnPlaybackError = false;
+  int _skipOnPlaybackErrorMax = 3;
   // 伴唱功能总开关（默认关闭；关闭时播放页不显示伴唱入口）
   bool _accompanyFeatureEnabled = false;
   // 伴唱伴奏来源（在线伴奏 / 端侧分离；默认在线）
@@ -784,6 +789,7 @@ class _SettingsPageState extends State<SettingsPage>
     _useDynamicColor = theme.useDynamicColor;
     _useCoverSeedColor = theme.useCoverSeedColor;
     _useAmStylePlayer = theme.useAmStylePlayer;
+    _useNeteaseStylePlayer = theme.useNeteaseStylePlayer;
     _lyricDoubleTapToJump = theme.lyricDoubleTapToJump;
     _useArtistPhotoBackground = theme.useArtistPhotoBackground;
     _artistPhotoInterval = theme.artistPhotoInterval;
@@ -848,6 +854,7 @@ class _SettingsPageState extends State<SettingsPage>
     final useCoverSeedColor = themeProvider.useCoverSeedColor;
     // 从 ThemeProvider 同步「Apple Music 风格播放页」开关状态
     final useAmStylePlayer = themeProvider.useAmStylePlayer;
+    final useNeteaseStylePlayer = themeProvider.useNeteaseStylePlayer;
     final lyricDoubleTapToJump = themeProvider.lyricDoubleTapToJump;
     final useArtistPhotoBackground = themeProvider.useArtistPhotoBackground;
     final artistPhotoInterval = themeProvider.artistPhotoInterval;
@@ -892,6 +899,10 @@ class _SettingsPageState extends State<SettingsPage>
     final disableSystemAudioEffects = await _settingsRepository
         .getDisableSystemAudioEffects();
     final pauseFadeEnabled = await _settingsRepository.getPauseFadeEnabled();
+    final skipOnPlaybackError = await _settingsRepository
+        .getSkipOnPlaybackError();
+    final skipOnPlaybackErrorMax = await _settingsRepository
+        .getSkipOnPlaybackErrorMax();
     final accompanyFeatureEnabled = await _settingsRepository
         .getAccompanyFeatureEnabled();
     final accompanySource = await _settingsRepository.getAccompanySource();
@@ -1047,6 +1058,7 @@ class _SettingsPageState extends State<SettingsPage>
       _useDynamicColor = useDynamicColor;
       _useCoverSeedColor = useCoverSeedColor;
       _useAmStylePlayer = useAmStylePlayer;
+      _useNeteaseStylePlayer = useNeteaseStylePlayer;
       _lyricDoubleTapToJump = lyricDoubleTapToJump;
       _useArtistPhotoBackground = useArtistPhotoBackground;
       _artistPhotoInterval = artistPhotoInterval;
@@ -1088,6 +1100,8 @@ class _SettingsPageState extends State<SettingsPage>
       _lockScreenLyricEnabled = lockScreenLyricEnabled;
       _disableSystemAudioEffects = disableSystemAudioEffects;
       _pauseFadeEnabled = pauseFadeEnabled;
+      _skipOnPlaybackError = skipOnPlaybackError;
+      _skipOnPlaybackErrorMax = skipOnPlaybackErrorMax;
       _accompanyFeatureEnabled = accompanyFeatureEnabled;
       _accompanySource = accompanySource;
       _crossfadeEnabled = crossfadeEnabled;
@@ -5880,6 +5894,50 @@ class _SettingsPageState extends State<SettingsPage>
             _settingsRepository.setPauseFadeEnabled(value);
           },
         ),
+        // search: 播放失败 无法播放 自动切歌 跳歌 跳过 换源 音源 url
+        SwitchListTile(
+          title: const Text('播放失败自动切歌'),
+          subtitle: const Text('仅换源模式：默认停留在当前歌曲；开启后失败自动切下一首'),
+          value: _skipOnPlaybackError,
+          onChanged: (value) {
+            AppHaptics.lightImpact(HapticCategory.control);
+            setState(() => _skipOnPlaybackError = value);
+            _settingsRepository.setSkipOnPlaybackError(value);
+          },
+        ),
+        // 从属项：关闭自动切歌时上限没有意义
+        if (_skipOnPlaybackError)
+          ListTile(
+            title: const Text('最多连续切歌'),
+            subtitle: TvDropdownMenu<int>(
+              items: [
+                for (var n = 1; n <= 10; n++)
+                  M3EDropdownItem(
+                    label: '$n 首',
+                    value: n,
+                    selected: _skipOnPlaybackErrorMax == n,
+                  ),
+              ],
+              singleSelect: true,
+              showChipAnimation: false,
+              fieldStyle: const M3EDropdownFieldStyle(
+                hintText: '选择最多连续切歌数量',
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+              onSelectionChanged: (selected) {
+                // 单选下再次点击已选中项会被取消选中：强制重建以恢复原值
+                if (selected.isEmpty) {
+                  setState(() {});
+                  return;
+                }
+                final value = selected.first.value;
+                if (value == _skipOnPlaybackErrorMax) return;
+                AppHaptics.lightImpact(HapticCategory.control);
+                setState(() => _skipOnPlaybackErrorMax = value);
+                _settingsRepository.setSkipOnPlaybackErrorMax(value);
+              },
+            ),
+          ),
         // search: 歌曲淡入淡出 交叉淡化 crossfade 渐入渐出 叠加 衔接 无缝 过渡
         SwitchListTile(
           title: const Text('歌曲淡入淡出'),
@@ -7662,33 +7720,71 @@ class _SettingsPageState extends State<SettingsPage>
   // ─────────────────────────────────────────────────────────────────────
 
   Widget _buildStyleCards(ColorScheme colorScheme) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+    // 三张卡片：一行两张 + 第二行一张（半宽），窄屏也能放得下预览。
+    return Column(
       children: [
-        _buildStyleCard(
-          colorScheme: colorScheme,
-          title: 'MD3Music',
-          subtitle: 'Material 3 风格',
-          isSelected: !_useAmStylePlayer,
-          onTap: () {
-            AppHaptics.lightImpact(HapticCategory.control);
-            setState(() => _useAmStylePlayer = false);
-            context.read<ThemeProvider>().setUseAmStylePlayer(false);
-          },
-          preview: _SettingsMd3StylePreview(colorScheme: colorScheme),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            _buildStyleCard(
+              colorScheme: colorScheme,
+              title: 'MD3Music',
+              subtitle: 'Material 3 风格',
+              isSelected: !_useAmStylePlayer && !_useNeteaseStylePlayer,
+              onTap: () {
+                AppHaptics.lightImpact(HapticCategory.control);
+                setState(() {
+                  _useAmStylePlayer = false;
+                  _useNeteaseStylePlayer = false;
+                });
+                final theme = context.read<ThemeProvider>();
+                theme.setUseAmStylePlayer(false);
+                theme.setUseNeteaseStylePlayer(false);
+              },
+              preview: _SettingsMd3StylePreview(colorScheme: colorScheme),
+            ),
+            const Gap(AppSpacing.lg),
+            _buildStyleCard(
+              colorScheme: colorScheme,
+              title: 'Apple Music',
+              subtitle: '模糊封面 + 逐字歌词',
+              isSelected: _useAmStylePlayer,
+              onTap: () {
+                AppHaptics.lightImpact(HapticCategory.control);
+                setState(() {
+                  _useAmStylePlayer = true;
+                  _useNeteaseStylePlayer = false;
+                });
+                final theme = context.read<ThemeProvider>();
+                theme.setUseAmStylePlayer(true);
+                theme.setUseNeteaseStylePlayer(false);
+              },
+              preview: _SettingsAmStylePreview(colorScheme: colorScheme),
+            ),
+          ],
         ),
         const Gap(AppSpacing.lg),
-        _buildStyleCard(
-          colorScheme: colorScheme,
-          title: 'Apple Music',
-          subtitle: '模糊封面 + 逐字歌词',
-          isSelected: _useAmStylePlayer,
-          onTap: () {
-            AppHaptics.lightImpact(HapticCategory.control);
-            setState(() => _useAmStylePlayer = true);
-            context.read<ThemeProvider>().setUseAmStylePlayer(true);
-          },
-          preview: _SettingsAmStylePreview(colorScheme: colorScheme),
+        Row(
+          children: [
+            _buildStyleCard(
+              colorScheme: colorScheme,
+              title: '网易云音乐',
+              subtitle: '黑胶唱片 + 唱针',
+              isSelected: _useNeteaseStylePlayer,
+              onTap: () {
+                AppHaptics.lightImpact(HapticCategory.control);
+                setState(() {
+                  _useNeteaseStylePlayer = true;
+                  _useAmStylePlayer = false;
+                });
+                final theme = context.read<ThemeProvider>();
+                theme.setUseNeteaseStylePlayer(true);
+                theme.setUseAmStylePlayer(false);
+              },
+              preview: _SettingsNeteaseStylePreview(colorScheme: colorScheme),
+            ),
+            const Expanded(child: SizedBox.shrink()),
+          ],
         ),
       ],
     );
@@ -8226,8 +8322,101 @@ class _SettingsAmStylePreview extends StatelessWidget {
   }
 }
 
+/// 网易云风格播放页预览：黑胶唱片 + 唱针 + 底部控制行。
+class _SettingsNeteaseStylePreview extends StatelessWidget {
+  final ColorScheme colorScheme;
+
+  const _SettingsNeteaseStylePreview({required this.colorScheme});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF3A3A3C), Color(0xFF121212)],
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.keyboard_arrow_down,
+                  size: 14,
+                  color: Colors.white70,
+                ),
+                const SizedBox(width: 4),
+                Container(width: 32, height: 3, color: Colors.white54),
+                const Spacer(),
+                const Icon(Icons.ios_share, size: 11, color: Colors.white54),
+              ],
+            ),
+            Expanded(
+              child: Center(
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.black,
+                        border: Border.all(color: Colors.white24),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 26,
+                          height: 26,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: colorScheme.primary.withValues(alpha: 0.85),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: -6,
+                      right: -8,
+                      child: Transform.rotate(
+                        angle: 0.6,
+                        child: Container(
+                          width: 3,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: Colors.white70,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Container(height: 2, color: Colors.white24),
+            const SizedBox(height: 6),
+            const Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                Icon(Icons.play_arrow, size: 15, color: Colors.white),
+                Icon(Icons.skip_previous, size: 12, color: Colors.white70),
+                Icon(Icons.skip_next, size: 12, color: Colors.white70),
+                Icon(Icons.queue_music, size: 12, color: Colors.white70),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// 「过滤正则」编辑弹层（「隐藏歌词作者信息」开启后可进入）。
-///
 /// 保存前用 [LyricCreditFilter.isValidPattern] 校验：非法正则不写入偏好，
 /// 以 Toast 提示（过滤器侧另有回退默认的兜底，此处即时反馈体验更好）。
 /// 独立成 StatefulWidget 是为了正确 dispose 输入控制器。

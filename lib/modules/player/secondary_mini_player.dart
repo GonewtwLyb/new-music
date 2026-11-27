@@ -17,6 +17,7 @@ import '../../core/layout/ime_collapse.dart';
 import '../../core/layout/page_title_alignment.dart';
 import '../../core/layout/responsive_layout.dart';
 import '../../core/layout/ui_density.dart';
+import '../../core/source/source_manager.dart';
 import '../../core/services/player_frame_driver.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../data/repositories/settings_repository.dart';
@@ -1628,6 +1629,11 @@ class _SecondaryMiniPlayerState extends State<SecondaryMiniPlayer>
               song: song,
               titleStyle: styles.title,
               subtitleStyle: styles.subtitle,
+              // 取链时在歌名下方显示获取过程提示（仅换源模式）。
+              subtitleText:
+                  SourceManager.instance.isScriptMode && player.isResolvingUrl
+                  ? '正在获取播放链接…'
+                  : null,
               crossAxisAlignment: CrossAxisAlignment.center,
               textAlign: TextAlign.center,
               // 飞行起点行对齐 = 胶囊真身的逐行居中。缺省 centerLeft 是常驻条

@@ -20,6 +20,7 @@ class ThemeProvider extends ChangeNotifier {
   static const String _dynamicKey = 'use_dynamic_color';
   static const String _coverDynamicKey = 'use_cover_dynamic_color';
   static const String _amStylePlayerKey = 'use_am_style_player';
+  static const String _neteaseStylePlayerKey = 'use_netease_style_player';
   static const String _manualSeedKey = 'manual_seed_color';
   static const String _oledBlackKey = 'use_oled_black';
   // 「显示大小」档位（安卓系统同名设置的语义，见 core/layout/ui_density.dart）
@@ -59,15 +60,17 @@ class ThemeProvider extends ChangeNotifier {
   bool _useCoverSeedColor = false;
   Color? _coverSeedColor;
   bool _useAmStylePlayer = false;
+  /// 网易云风格播放页（黑胶唱片 + 唱针 + 歌词页）。
+  bool _useNeteaseStylePlayer = false;
   late final Future<void> amStylePlayerReady;
   late final Future<void> windowsSettingsReady;
   Color? _manualSeedColor;
   bool _useOledBlack = false;
   double _displayScale =
       defaultDisplayScaleForPlatform(defaultTargetPlatform);
-  // 底部导航栏文字显示行为（默认始终不显示）
+  // 底部导航栏文字显示行为（默认始终显示，可在设置里改为仅当前页/不显示）
   NavigationDestinationLabelBehavior _navLabelBehavior =
-      NavigationDestinationLabelBehavior.alwaysHide;
+      NavigationDestinationLabelBehavior.alwaysShow;
   // 字体来源（system / bundled（已废弃，等同 system）/ custom）
   FontSource _fontSource = FontSource.system;
   // 用户选择的字体文件路径（原生端拷贝到 filesDir 后的真实路径）
@@ -105,6 +108,8 @@ class ThemeProvider extends ChangeNotifier {
   bool get useCoverSeedColor => _useCoverSeedColor;
   Color? get coverSeedColor => _coverSeedColor;
   bool get useAmStylePlayer => _useAmStylePlayer;
+  /// 是否使用网易云风格播放页（优先级高于 Apple Music 风格）。
+  bool get useNeteaseStylePlayer => _useNeteaseStylePlayer;
   Color? get manualSeedColor => _manualSeedColor;
   bool get useOledBlack => _useOledBlack;
   double get displayScale => _displayScale;
@@ -248,7 +253,7 @@ class ThemeProvider extends ChangeNotifier {
     await windowsSettingsReady;
     _themeMode = ThemeMode.system;
     _manualSeedColor = null;
-    _navLabelBehavior = NavigationDestinationLabelBehavior.alwaysHide;
+    _navLabelBehavior = NavigationDestinationLabelBehavior.alwaysShow;
     _loadedCustomFontFamily = null;
     _backgroundSeedColor = null;
     _amPlayerBlur = 30.0;
@@ -384,6 +389,7 @@ class ThemeProvider extends ChangeNotifier {
   Future<void> _loadAmStylePlayer() async {
     final prefs = await SharedPreferences.getInstance();
     _useAmStylePlayer = prefs.getBool(_amStylePlayerKey) ?? false;
+    _useNeteaseStylePlayer = prefs.getBool(_neteaseStylePlayerKey) ?? false;
     notifyListeners();
   }
 
@@ -394,9 +400,32 @@ class ThemeProvider extends ChangeNotifier {
   Future<void> setUseAmStylePlayer(bool enabled) async {
     if (_useAmStylePlayer == enabled) return;
     _useAmStylePlayer = enabled;
+    // 两种非 MD3 样式互斥：开启 AM 时关闭网易云样式。
+    if (enabled) _useNeteaseStylePlayer = false;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_amStylePlayerKey, enabled);
+    if (enabled) {
+      await prefs.setBool(_neteaseStylePlayerKey, false);
+    }
+  }
+
+  /// 切换「网易云风格播放页」开关。
+  ///
+  /// 与 [setUseAmStylePlayer] 互斥：开启本样式时自动关闭 Apple Music 样式；
+  /// 关闭时回落到原版 MD3 或用户先前选择的 Apple Music 样式（由设置页负责）。
+  Future<void> setUseNeteaseStylePlayer(bool enabled) async {
+    if (_useNeteaseStylePlayer == enabled) return;
+    _useNeteaseStylePlayer = enabled;
+    if (enabled && _useAmStylePlayer) {
+      _useAmStylePlayer = false;
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_neteaseStylePlayerKey, enabled);
+    if (enabled) {
+      await prefs.setBool(_amStylePlayerKey, false);
+    }
   }
 
   /// 加载「歌词双击跳转」开关持久化值，默认关闭。
@@ -541,7 +570,7 @@ class ThemeProvider extends ChangeNotifier {
   /// - 读到 Int 即迁移前旧存量，按 index 解析后**就地覆写一次 name**
   ///   （同 key 直接 `setString` 覆盖旧 Int 值；SharedPreferences 一个 key 只有
   ///   一个值，覆盖后类型即变 String，无需 remove——remove 会连新值一起删掉）；
-  /// - 其余（无值 / 越界 index / 无法匹配的 name）保持默认 alwaysHide。
+  /// - 其余（无值 / 越界 index / 无法匹配的 name）保持默认 alwaysShow。
   ///   迁移幂等：迁移后下次加载读到 String，不再触发写。
   /// 必须用**不做类型转换**的 [SharedPreferences.get] 读原始值：`getString` 对 Int
   /// 存量、`getInt` 对 String 存量都会**抛类型转换异常**（不是返回 null），

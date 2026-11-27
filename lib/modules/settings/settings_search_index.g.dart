@@ -149,6 +149,8 @@ const List<({String label, String category, String subpage, String aliases})>
   (label: '播放内容', category: '播放', subpage: '播放行为', aliases: '播放内容 音源 每日推荐 私人FM 红心 探索 小众 刷歌推荐 继续上次 续播 电台'),
   (label: '自动打开播放页', category: '播放', subpage: '播放行为', aliases: '自动打开 播放页 全屏 推起 进播放页 启动'),
   (label: '暂停淡入淡出', category: '播放', subpage: '播放行为', aliases: '淡入淡出 渐变 音量'),
+  (label: '播放失败自动切歌', category: '播放', subpage: '播放行为', aliases: '播放失败 无法播放 自动切歌 跳歌 跳过 换源 音源'),
+  (label: '最多连续切歌', category: '播放', subpage: '播放行为', aliases: '最多连续切歌 上限 次数 跳歌 失败'),
   (label: '歌曲淡入淡出', category: '播放', subpage: '播放行为', aliases: '歌曲淡入淡出 交叉淡化 crossfade 渐入渐出 叠加 衔接 无缝 过渡'),
   (label: '淡出时长', category: '播放', subpage: '播放行为', aliases: '交叉淡化时长 淡化 时长 秒数 crossfade 叠加'),
   (label: '自动混音（AutoMix）', category: '播放', subpage: '播放行为', aliases: '自动混音 AutoMix 无缝过渡 对拍 节拍 变速 混音 DJ'),
