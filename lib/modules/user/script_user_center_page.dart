@@ -163,8 +163,7 @@ class _ScriptUserCenterPageState extends State<ScriptUserCenterPage> {
     final label = active == null ? '未启用音源' : active.name;
     return InkWell(
       borderRadius: BorderRadius.circular(999),
-      onTap: () =>
-          AdaptiveNav.openDetail(context, (_) => const SourceSettingsPage()),
+      onTap: () => _showSourceSwitcher(context),
       child: Container(
         padding: const EdgeInsets.symmetric(
           horizontal: AppSpacing.md,
@@ -194,6 +193,97 @@ class _ScriptUserCenterPageState extends State<ScriptUserCenterPage> {
           ],
         ),
       ),
+    );
+  }
+
+  /// 点击音源胶囊：弹出已导入音源列表，直接选择切换（末尾保留音源管理入口）。
+  Future<void> _showSourceSwitcher(BuildContext context) async {
+    final manager = SourceManager.instance;
+    await manager.ensureInitialized();
+    if (!mounted) return;
+    final scripts = manager.scripts;
+    if (scripts.isEmpty) {
+      // 还没导入音源：直接进管理页导入。
+      AdaptiveNav.openDetail(context, (_) => const SourceSettingsPage());
+      return;
+    }
+    final activeId = manager.activeScript?.id;
+    await showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        final cs = Theme.of(sheetContext).colorScheme;
+        final tt = Theme.of(sheetContext).textTheme;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.lg,
+                0,
+                AppSpacing.lg,
+                AppSpacing.sm,
+              ),
+              child: Text('切换音源', style: tt.titleMedium),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final script in scripts)
+                    ListTile(
+                      leading: Icon(
+                        script.id == activeId
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                        color: script.id == activeId
+                            ? cs.primary
+                            : cs.onSurfaceVariant,
+                      ),
+                      title: Text(script.name),
+                      subtitle: Text(
+                        [
+                          if (script.qualities.isNotEmpty)
+                            '最高 ${script.maxQuality.label}',
+                          if (script.version.isNotEmpty) 'v${script.version}',
+                          if (script.author.isNotEmpty) script.author,
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: () async {
+                        Navigator.of(sheetContext).pop();
+                        if (script.id == activeId) return;
+                        final switched = await manager.activateScript(
+                          script.id,
+                        );
+                        showToast(
+                          switched == null
+                              ? '切换失败，请检查音源脚本'
+                              : '已切换到 ${switched.name}',
+                        );
+                      },
+                    ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.settings_outlined),
+                    title: const Text('音源管理'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      AdaptiveNav.openDetail(
+                        context,
+                        (_) => const SourceSettingsPage(),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1231,11 +1321,14 @@ class _ScriptUserCenterPageState extends State<ScriptUserCenterPage> {
     );
   }
 
-  /// 从侧栏打开页面：先关抽屉，再 push 到根栈（返回回到「我的」）。
+  /// 从侧栏打开页面：先关抽屉，再 push 到当前页面的导航栈（返回回到「我的」）。
+  ///
+  /// 抽屉是所在路由的 LocalHistoryEntry，必须用「最近的」Navigator 关闭；
+  /// 之前用 rootNavigator.pop()，实际把承载「我的」的整条页面路由弹掉了，
+  /// 于是从设置/音源管理手势返回时没有可回退的页面，直接退到系统桌面。
   void _openFromDrawer(BuildContext context, Widget page) {
-    final navigator = Navigator.of(context, rootNavigator: true);
-    navigator.pop();
-    navigator.push(MaterialPageRoute(builder: (_) => page));
+    Navigator.of(context).pop();
+    AdaptiveNav.openDetail(context, (_) => page);
   }
 
   /// 「我的」里的 LaunchPad 入口：作为二级路由打开，点击卡片后回退并切到目标页。

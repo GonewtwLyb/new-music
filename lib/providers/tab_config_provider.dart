@@ -90,6 +90,17 @@ const List<TabItem> kOptionalTabs = [
   if (kTvBuild) TabItem(id: 'settings', label: '设置', pinnedTitle: true),
 ];
 
+/// 换源模式默认底栏（顺序即显示顺序）：发现、歌单、搜索、我的。
+///
+/// 换源模式的主路径是「搜索/歌单 → 播放」，因此默认只保留这四个入口；
+/// 其余 Tab（收藏、LaunchPad、本地音乐等）仍可在「主页管理」里手动开启。
+const List<String> kScriptDefaultTabIds = [
+  'discover',
+  'playlists',
+  'search',
+  'user',
+];
+
 /// 所有可用 Tab（默认显示 + 可选）。
 ///
 /// **平台过滤**：听歌识别依赖 Android 麦克风采集 + RMS 分析链路，
@@ -162,12 +173,60 @@ class TabConfigProvider extends ChangeNotifier {
   /// LaunchPad、主页管理、底部导航共用这一判据，避免三处口径不一致。
   bool isTabAvailable(TabItem tab) => isTabAvailableIn(tab, _mode);
 
-  /// 当前模式下「默认可见」的 Tab：固定 Tab 之外，换源模式额外放开搜索
-  /// 与歌单，符合「搜索/歌单 → 播放」主路径。
-  bool _defaultVisible(TabItem tab) =>
-      kDefaultTabs.any((t) => t.id == tab.id) ||
-      (_mode == SourceMode.script &&
-          (tab.id == 'search' || tab.id == 'playlists'));
+  /// 当前模式下「默认可见」的 Tab。
+  /// 酷狗模式沿用 [kDefaultTabs]；换源模式固定为「发现、歌单、搜索、我的」。
+  bool _defaultVisible(TabItem tab) {
+    if (_mode == SourceMode.script) {
+      return kScriptDefaultTabIds.contains(tab.id);
+    }
+    return kDefaultTabs.any((t) => t.id == tab.id);
+  }
+
+  /// 默认布局顺序：换源模式把四个默认入口排在最前，其余 Tab 追加在后
+  /// （保持隐藏，供「主页管理」里按需开启）。
+  List<TabItem> _defaultOrderedTabs() {
+    if (_mode != SourceMode.script) return List.from(_availableTabs);
+    final byId = {for (final t in _availableTabs) t.id: t};
+    final ordered = <TabItem>[
+      for (final id in kScriptDefaultTabIds)
+        if (byId[id] != null) byId[id]!,
+    ];
+    for (final tab in _availableTabs) {
+      if (!ordered.any((t) => t.id == tab.id)) ordered.add(tab);
+    }
+    return ordered;
+  }
+
+  /// 默认隐藏集合：当前模式下所有「非默认可见」的 Tab。
+  Set<String> _defaultHiddenTabs() => {
+        for (final tab in _availableTabs)
+          if (!_defaultVisible(tab)) tab.id,
+      };
+
+  /// 换源模式底栏布局版本。
+  static const int _scriptTabLayoutVersion = 1;
+
+  /// 换源模式旧布局一次性迁移为「发现、歌单、搜索、我的」。
+  ///
+  /// 只在首次进入换源模式时执行，之后用户的自定义布局会被尊重。
+  /// 返回 true 表示已迁移并完成持久化，调用方无需再读旧配置。
+  Future<bool> _migrateScriptLayoutIfNeeded() async {
+    if (_mode != SourceMode.script) return false;
+    if (await _repo.getScriptTabLayoutVersion() >= _scriptTabLayoutVersion) {
+      return false;
+    }
+    _allTabs = _defaultOrderedTabs();
+    _hiddenTabs = _defaultHiddenTabs();
+    _rebuildVisible();
+    notifyListeners();
+    await _repo.setTabOrder(
+      _allTabs.map((t) => t.id).toList(),
+      mode: _mode.name,
+    );
+    await _repo.setHiddenTabs(_hiddenTabs, mode: _mode.name);
+    await _repo.setScriptTabLayoutVersion(_scriptTabLayoutVersion);
+    return true;
+  }
 
   late final Future<void> settingsReady;
 
@@ -203,6 +262,9 @@ class TabConfigProvider extends ChangeNotifier {
         await _repo.setTabConfigMigrationVersion(tabConfigMigrationVersion);
       }
 
+      // 换源模式的旧布局只重置一次，之后尊重用户在「主页管理」里的自定义。
+      if (await _migrateScriptLayoutIfNeeded()) return;
+
       if (order != null && order.isNotEmpty) {
         // 按持久化顺序重排
         final ordered = <TabItem>[];
@@ -225,17 +287,9 @@ class TabConfigProvider extends ChangeNotifier {
         }
         _allTabs = ordered;
       } else {
-        // 新用户：使用全部可用 Tab，可选 Tab 默认隐藏。
-        _allTabs = List.from(_availableTabs);
-        _hiddenTabs = {
-          for (final tab in kOptionalTabs) tab.id,
-        };
-        // 换源模式默认把搜索与歌单放到首页，符合「搜索/歌单→播放」主路径。
-        if (_mode == SourceMode.script) {
-          _hiddenTabs
-            ..remove('search')
-            ..remove('playlists');
-        }
+        // 新用户 / 未自定义：按当前模式的默认布局。
+        _allTabs = _defaultOrderedTabs();
+        _hiddenTabs = _defaultHiddenTabs();
       }
 
       _rebuildVisible();
@@ -261,6 +315,7 @@ class TabConfigProvider extends ChangeNotifier {
   }
 
   Future<void> _reloadLayoutForMode() async {
+    if (await _migrateScriptLayoutIfNeeded()) return;
     final order = await _repo.getTabOrder(mode: _mode.name);
     final hidden = await _repo.getHiddenTabs(mode: _mode.name);
     _hiddenTabs = hidden;
@@ -276,15 +331,8 @@ class TabConfigProvider extends ChangeNotifier {
       }
       _allTabs = ordered;
     } else {
-      _allTabs = List.from(_availableTabs);
-      _hiddenTabs = {
-        for (final tab in kOptionalTabs) tab.id,
-      };
-      if (_mode == SourceMode.script) {
-        _hiddenTabs
-          ..remove('search')
-          ..remove('playlists');
-      }
+      _allTabs = _defaultOrderedTabs();
+      _hiddenTabs = _defaultHiddenTabs();
     }
 
     _rebuildVisible();
@@ -395,22 +443,18 @@ class TabConfigProvider extends ChangeNotifier {
 
   /// 重置为默认配置（只重置当前模式）。
   Future<void> resetToDefault() async {
-    _allTabs = List.from(_availableTabs);
-    _hiddenTabs = {
-      for (final t in kOptionalTabs) t.id,
-    };
-    if (_mode == SourceMode.script) {
-      _hiddenTabs
-        ..remove('search')
-        ..remove('playlists');
-    }
+    _allTabs = _defaultOrderedTabs();
+    _hiddenTabs = _defaultHiddenTabs();
     _rebuildVisible();
     notifyListeners();
     await _repo.setTabOrder(
-      _availableTabs.map((t) => t.id).toList(),
+      _allTabs.map((t) => t.id).toList(),
       mode: _mode.name,
     );
     await _repo.setHiddenTabs(_hiddenTabs, mode: _mode.name);
+    if (_mode == SourceMode.script) {
+      await _repo.setScriptTabLayoutVersion(_scriptTabLayoutVersion);
+    }
   }
 
   /// 根据 tab id 获取其在 visibleTabs 中的索引。

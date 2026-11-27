@@ -1037,6 +1037,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool get isResolvingUrl => _isResolvingUrl;
   String? get resolveError => _resolveError;
   String? get resolveErrorForDisplay {
+    // 换源（脚本音源）失败保持静默（对齐落雪）：不投放「无法获取播放链接，请重试」
+    // 提示条与重试按钮，失败原因只进诊断日志；后台自愈仍照常进行。
+    if (_currentSong?.isScriptSong ?? false) return null;
     // 网络类失败已进入自愈会话：不投放常驻错误条（自动重试 / 等待网络恢复），
     // 预算耗尽也只 toast（见 [_failResolution]），不留需要点击的重试控件。
     if (_networkRecoverySongId != null &&
@@ -1098,12 +1101,15 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (kIsWeb || song == null || !(song.isOnline || song.isCloud)) {
       return false;
     }
+    // 换源歌曲不依赖酷狗登录态，不能按「未登录」误判成确定性失败而放弃自愈。
     final kind = classifyPlaybackRecoveryFailure(
       hasFailure: true,
       userCanceled:
           _lastRequestCancellationSource ==
           _PlaybackRequestCancellationSource.userPause,
-      authenticationRequired: !KugouApiClient().isLoggedIn,
+      authenticationRequired: song.isScriptSong
+          ? false
+          : !KugouApiClient().isLoggedIn,
       paidContent: song.isLongAudio,
       networkAvailable: _lastHasNetwork,
     );
@@ -1126,7 +1132,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _engageNetworkRecovery(Song song) {
     _networkRecoverySongId = song.id;
     if (!_lastHasNetwork) {
-      if (!_networkFailureToasted && !_isDisposed) {
+      // 换源歌曲静默等待网络恢复，不弹「请检查网络」toast。
+      if (!_networkFailureToasted && !_isDisposed && !song.isScriptSong) {
         _networkFailureToasted = true;
         showToast(
           safePlaybackErrorMessage('播放失败，请检查网络') ?? '播放失败，请检查网络',
@@ -1878,7 +1885,10 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       userCanceled:
           _lastRequestCancellationSource ==
           _PlaybackRequestCancellationSource.userPause,
-      authenticationRequired: !apiClient.isLoggedIn,
+      // 换源歌曲与酷狗登录态无关，不能因此中断自愈。
+      authenticationRequired: (song?.isScriptSong ?? false)
+          ? false
+          : !apiClient.isLoggedIn,
       paidContent: song?.isLongAudio ?? false,
       networkAvailable: _lastHasNetwork,
     );
@@ -1898,7 +1908,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (!_failedRecoveryBudget.tryConsume(song.id)) {
       // 前台自愈预算耗尽：不再自动重试，也不再投放常驻错误条——只 toast
       // 一次；用户再次点播或网络恢复事件会开启新的恢复窗口。
+      // 换源歌曲预算耗尽也静默停住，不弹失败 toast（对齐落雪）。
       if (!_isAppBackgrounded &&
+          !song.isScriptSong &&
           _networkRecoverySongId == song.id &&
           !_networkFailureToasted) {
         _networkFailureToasted = true;
@@ -7465,37 +7477,38 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 播放失败后的统一处置。
   ///
-  /// 默认只在当前歌曲停下（弹窗提示，不自动切歌）；用户在设置里开启
-  /// 「播放失败自动切歌」后，才按 [SettingsRepository.skipOnPlaybackErrorMax]
+  /// 酷狗模式：弹「歌曲无法播放」窗后按播放列表自动下一首（既有行为）。
+  /// 换源（脚本音源）：对齐落雪静默处理，不弹窗也不出提示条；只有用户在设置里
+  /// 开启「播放失败自动切歌」后，才按 [SettingsRepository.skipOnPlaybackErrorMax]
   /// 的上限连续跳过，避免网络/音源异常时一口气跳完整队列。
   Future<void> _handlePlaybackFailure(
     Song failedSong, {
     required bool autoPlay,
   }) async {
-    // 酷狗模式保持既有行为（弹窗后按播放列表自动下一首），
-    // 新策略只作用于换源（脚本音源）播放。
-    if (!failedSong.isScriptSong) {
-      _showUnplayableSongDialog(failedSong);
-      if (_playlist.length > 1 && !failedSong.isLongAudio) {
-        await next(autoPlay: autoPlay);
-      }
-      return;
-    }
-    final canSkip = _playlist.length > 1 && !failedSong.isLongAudio;
-    final skipEnabled = canSkip && SettingsRepository.skipOnPlaybackError.value;
-    final maxSkip = SettingsRepository.skipOnPlaybackErrorMax.value;
-    final willSkip = skipEnabled && _consecutiveFailureSkips < maxSkip;
-    if (!willSkip) {
-      // 停在当前歌曲时才弹窗：自动切歌路径不弹，否则连续跳过会堆叠多个对话框
-      _showUnplayableSongDialog(failedSong);
-      if (_consecutiveFailureSkips >= maxSkip) {
+    // 换源（脚本音源）参照落雪的静默处理：失败只记诊断日志，不弹「歌曲无法播放」
+    // 窗；用户开启「播放失败自动切歌」时才按上限连续跳过，否则停在当前歌曲。
+    if (failedSong.isScriptSong) {
+      final canSkip = _playlist.length > 1 && !failedSong.isLongAudio;
+      final skipEnabled =
+          canSkip && SettingsRepository.skipOnPlaybackError.value;
+      final maxSkip = SettingsRepository.skipOnPlaybackErrorMax.value;
+      final willSkip = skipEnabled && _consecutiveFailureSkips < maxSkip;
+      if (!willSkip) {
         // 达到上限后归零，下一次手动播放重新计数
-        _consecutiveFailureSkips = 0;
+        if (_consecutiveFailureSkips >= maxSkip) {
+          _consecutiveFailureSkips = 0;
+        }
+        return;
       }
+      _consecutiveFailureSkips++;
+      await next(autoPlay: autoPlay);
       return;
     }
-    _consecutiveFailureSkips++;
-    await next(autoPlay: autoPlay);
+    // 酷狗模式保持既有行为：弹窗后按播放列表自动下一首。
+    _showUnplayableSongDialog(failedSong);
+    if (_playlist.length > 1 && !failedSong.isLongAudio) {
+      await next(autoPlay: autoPlay);
+    }
   }
 
   /// 手动选歌无法播放时，弹出提示对话框（提供查看 MV 和评论的入口）。

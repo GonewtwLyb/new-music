@@ -2111,6 +2111,35 @@ class SettingsRepository {
     await prefs.setInt(_keyTabConfigMigrationVersion, version);
   }
 
+  /// 换源模式底栏布局版本：<1 表示仍是旧的默认布局，
+  /// 需要一次性重置为「发现、歌单、搜索、我的」。
+  static const String _keyScriptTabLayoutVersion =
+      'settings_script_tab_layout_version';
+
+  Future<int> getScriptTabLayoutVersion() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_keyScriptTabLayoutVersion) ?? 0;
+  }
+
+  Future<void> setScriptTabLayoutVersion(int version) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_keyScriptTabLayoutVersion, version);
+  }
+
+  // ===== 音源脚本排序 =====
+  static const String _keySourceScriptOrder = 'settings_source_script_order';
+
+  /// 读取脚本音源的展示顺序（脚本 id 列表）；空表示未自定义。
+  Future<List<String>> getSourceScriptOrder() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getStringList(_keySourceScriptOrder) ?? const [];
+  }
+
+  Future<void> setSourceScriptOrder(List<String> order) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_keySourceScriptOrder, order);
+  }
+
   // ===== 桌面快捷方式配置 =====
   static const String _keyDesktopShortcutOrder =
       'settings_desktop_shortcut_order';

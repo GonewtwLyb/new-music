@@ -1,3 +1,4 @@
+import 'package:m3e_core/m3e_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -258,9 +259,39 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
             ),
           )
         else
-          ..._scripts.map((script) => _scriptTile(script, cs)),
+          M3EReorderableDismissibleList(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: _scripts.length,
+            keyBuilder: (index) => ValueKey(_scripts[index].id),
+            onReorder: _reorder,
+            // 关掉卡片自绘的背景/圆角/滑动：行内是自带样式的 Card + ListTile，
+            // 本列表只做排序，没有滑动删除。
+            style: M3EDismissibleCardStyle(
+              outerRadius: 0,
+              innerRadius: 0,
+              gap: 0,
+              padding: EdgeInsets.zero,
+              color: Colors.transparent,
+              direction: DismissDirection.none,
+            ),
+            itemBuilder: (context, index) => _scriptTile(_scripts[index], cs),
+          ),
       ],
     );
+  }
+
+  /// 拖拽排序：把 [oldIndex] 的脚本移动到 [newIndex]，并按新顺序持久化。
+  Future<void> _reorder(int oldIndex, int newIndex) async {
+    if (_busy) return;
+    if (oldIndex < 0 || oldIndex >= _scripts.length) return;
+    final ids = _scripts.map((script) => script.id).toList();
+    final moved = ids.removeAt(oldIndex);
+    // 与 ReorderableListView 一致：向下拖动时插入位需要 -1。
+    final adjusted = (newIndex > oldIndex ? newIndex - 1 : newIndex)
+        .clamp(0, ids.length);
+    ids.insert(adjusted, moved);
+    await _run(() => _manager.reorderScripts(ids));
   }
 
   Widget _scriptTile(ScriptManifest script, ColorScheme cs) {
@@ -286,30 +317,36 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
           overflow: TextOverflow.ellipsis,
         ),
         onTap: _busy ? null : () => _activate(script.id),
-        trailing: PopupMenuButton<String>(
-          enabled: !_busy,
-          onSelected: (value) {
-            switch (value) {
-              case 'test':
-                _test(script.id);
-              case 'delete':
-                _confirmDelete(script);
-              case 'toggle':
-                _run(
-                  () => _manager.setScriptEnabled(
-                    script.id,
-                    !script.enabled,
-                  ),
-                );
-            }
-          },
-          itemBuilder: (context) => [
-            const PopupMenuItem(value: 'test', child: Text('测试连接')),
-            PopupMenuItem(
-              value: 'toggle',
-              child: Text(script.enabled ? '停用' : '启用'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.drag_handle, size: 20, color: cs.onSurfaceVariant),
+            PopupMenuButton<String>(
+              enabled: !_busy,
+              onSelected: (value) {
+                switch (value) {
+                  case 'test':
+                    _test(script.id);
+                  case 'delete':
+                    _confirmDelete(script);
+                  case 'toggle':
+                    _run(
+                      () => _manager.setScriptEnabled(
+                        script.id,
+                        !script.enabled,
+                      ),
+                    );
+                }
+              },
+              itemBuilder: (context) => [
+                const PopupMenuItem(value: 'test', child: Text('测试连接')),
+                PopupMenuItem(
+                  value: 'toggle',
+                  child: Text(script.enabled ? '停用' : '启用'),
+                ),
+                const PopupMenuItem(value: 'delete', child: Text('删除')),
+              ],
             ),
-            const PopupMenuItem(value: 'delete', child: Text('删除')),
           ],
         ),
       ),

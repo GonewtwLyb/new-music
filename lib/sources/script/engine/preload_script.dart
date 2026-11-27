@@ -15,6 +15,33 @@ const String kUserApiPreloadScript = r'''
 (function () {
   if (globalThis.userApi && globalThis.userApi.__md3) return;
 
+  // flutter_js 只注入了 setTimeout（且不返回定时器 id），没有 clearTimeout。
+  // 直接调用 clearTimeout 会抛 ReferenceError，导致桥结果回填中断、取链 Promise
+  // 永远不 resolve（真机日志：回填结果失败 + bridge timeout: http）。
+  // 这里包一层：自己发号并记录取消，补齐 clearTimeout。
+  (function installTimerCompat() {
+    if (typeof globalThis.setTimeout !== 'function') return;
+    if (typeof globalThis.clearTimeout === 'function') return;
+    const nativeSetTimeout = globalThis.setTimeout;
+    let seq = 0;
+    const cancelled = Object.create(null);
+    globalThis.setTimeout = function (fn, ms) {
+      const args = Array.prototype.slice.call(arguments, 2);
+      const id = ++seq;
+      nativeSetTimeout(function () {
+        if (cancelled[id]) {
+          delete cancelled[id];
+          return;
+        }
+        if (typeof fn === 'function') fn.apply(null, args);
+      }, ms || 0);
+      return id;
+    };
+    globalThis.clearTimeout = function (id) {
+      if (id != null) cancelled[id] = true;
+    };
+  })();
+
   const nativeSend = typeof sendMessage === 'function' ? sendMessage : null;
   let seq = 0;
   const pending = new Map();

@@ -38,6 +38,8 @@ class SourceManager extends ChangeNotifier {
   ScriptSource? _script;
   ScriptManifest? _activeScript;
   List<ScriptManifest> _scripts = const [];
+  /// 用户自定义的脚本展示顺序（脚本 id 列表）。
+  List<String> _scriptOrder = const [];
 
   final StreamController<SourceHealth> _healthController =
       StreamController<SourceHealth>.broadcast();
@@ -99,6 +101,7 @@ class SourceManager extends ChangeNotifier {
     try {
       _mode = SourceMode.fromName(await _settings.getSourceMode());
       _fallbackEnabled = await _settings.getScriptFallbackToKugou();
+      _scriptOrder = await _settings.getSourceScriptOrder();
       await _loadFavorites();
       await refreshScripts();
       await _loadActiveScript();
@@ -148,11 +151,41 @@ class SourceManager extends ChangeNotifier {
 
   Future<void> refreshScripts() async {
     try {
-      _scripts = await _scriptRepository.listScripts();
+      final loaded = await _scriptRepository.listScripts();
+      _scripts = _applyScriptOrder(loaded);
     } catch (e) {
       debugPrint('[SourceManager] 读取脚本列表失败: $e');
       _scripts = const [];
     }
+  }
+
+  /// 按用户自定义顺序排列脚本；顺序表里没有的（新导入）排在最前，
+  /// 与"刚导入就能在列表顶部看到"的直觉一致。
+  List<ScriptManifest> _applyScriptOrder(List<ScriptManifest> loaded) {
+    if (_scriptOrder.isEmpty) return loaded;
+    final byId = {for (final script in loaded) script.id: script};
+    final ordered = <ScriptManifest>[];
+    for (final id in _scriptOrder) {
+      final script = byId.remove(id);
+      if (script != null) ordered.add(script);
+    }
+    return [...byId.values, ...ordered];
+  }
+
+  /// 调整脚本顺序并持久化（音源管理页拖拽排序调用）。
+  Future<void> reorderScripts(List<String> orderedIds) async {
+    await ensureInitialized();
+    final byId = {for (final script in _scripts) script.id: script};
+    final ordered = <ScriptManifest>[];
+    for (final id in orderedIds) {
+      final script = byId.remove(id);
+      if (script != null) ordered.add(script);
+    }
+    ordered.addAll(byId.values);
+    _scripts = ordered;
+    _scriptOrder = ordered.map((script) => script.id).toList();
+    await _settings.setSourceScriptOrder(_scriptOrder);
+    notifyListeners();
   }
 
   Future<void> _loadActiveScript() async {
