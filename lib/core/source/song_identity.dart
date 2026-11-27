@@ -80,14 +80,18 @@ class SongIdentity {
     );
   }
 
-  /// 落雪 `songInfo` 结构。
+  /// 落雪 `songInfo` 结构（同时兼容历史脚本的字段名）。
   Map<String, dynamic> toScriptInfo([String? sourceId]) => {
         'name': name,
         'singer': singer,
         'albumName': album,
+        'album': album,
         'duration': duration.inSeconds,
+        'interval': duration.inSeconds,
         'source': sourceId ?? platform,
         'hash': rawId,
+        'id': rawId,
+        'songmid': rawId,
       };
 }
 

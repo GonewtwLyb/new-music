@@ -231,30 +231,26 @@ Future<(bool, bool, bool, ThemeMode?)> runBootstrap() async {
   // 桌面与 Android 都启动本地服务器（桌面走 dart:ffi 加载 kugou_server.dll）。
   // LocalHttpServer（DLNA 拉流）不再无条件启动：仅投屏本地歌曲时由
   // DlnaProvider.castSong 懒启动，避免 App 常驻一个局域网监听 socket。
+  // 换源模式同样需要本地服务：落雪（LX）自定义音源只负责取链/歌词/封面，
+  // 搜索、排行榜、精选等目录能力仍由酷狗后端兜底，因此这里不再按模式跳过。
   if (!kIsWeb) {
-    var savedMode = 'kugou';
-    try {
-      savedMode = await SettingsRepository().getSourceMode();
-    } catch (_) {}
-    if (savedMode != 'script') {
-      final serverClock = Stopwatch()..start();
-      unawaited(
-        KugouApiServer.start()
-            .then((_) {
-              DiagnosticLogger.instance.i(
-                '[Startup] phase=api_ready elapsed_ms=${startupClock.elapsedMilliseconds} '
-                'server_ms=${serverClock.elapsedMilliseconds}',
-              );
-            })
-            .catchError((Object error) {
-              DiagnosticLogger.instance.e(
-                '[Startup] phase=api_failed elapsed_ms=${startupClock.elapsedMilliseconds} '
-                'server_ms=${serverClock.elapsedMilliseconds} '
-                'error_type=${error.runtimeType}',
-              );
-            }),
-      );
-    }
+    final serverClock = Stopwatch()..start();
+    unawaited(
+      KugouApiServer.start()
+          .then((_) {
+            DiagnosticLogger.instance.i(
+              '[Startup] phase=api_ready elapsed_ms=${startupClock.elapsedMilliseconds} '
+              'server_ms=${serverClock.elapsedMilliseconds}',
+            );
+          })
+          .catchError((Object error) {
+            DiagnosticLogger.instance.e(
+              '[Startup] phase=api_failed elapsed_ms=${startupClock.elapsedMilliseconds} '
+              'server_ms=${serverClock.elapsedMilliseconds} '
+              'error_type=${error.runtimeType}',
+            );
+          }),
+    );
   }
 
   // 注册 Android 长按应用图标 Shortcut 回调。

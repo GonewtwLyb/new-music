@@ -49,6 +49,14 @@ const String kUserApiPreloadScript = r'''
     });
   }
 
+  // 同步桥：落雪把 zlib 当同步 API 用（直接返回 Buffer），
+  // 普通 bridge 是 Promise，会让脚本拿到 Promise 而不是解压结果。
+  function syncBridge(type, payload) {
+    if (!nativeSend) return null;
+    const raw = nativeSend('md3sync', JSON.stringify({ type: type, payload: payload }));
+    return typeof raw === 'string' ? raw : null;
+  }
+
   // ==================== UTF-8 / Base64 ====================
 
   function utf8Bytes(str) {
@@ -145,14 +153,31 @@ const String kUserApiPreloadScript = r'''
     return utf8Bytes(input == null ? '' : input);
   }
 
+  function makeBuffer(bytes) {
+    const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    buf.toString = function (format) {
+      return bufToString(buf, format);
+    };
+    buf.toJSON = function () {
+      return { type: 'Buffer', data: Array.from(buf) };
+    };
+    return buf;
+  }
+
   function bufferFrom(input, encoding) {
     if (typeof input === 'string') {
       const enc = (encoding || '').toLowerCase();
-      if (enc === 'base64') return b64ToBytes(input);
-      if (enc === 'hex') return new Uint8Array(input.match(/.{1,2}/g).map((x) => parseInt(x, 16)));
-      return utf8Bytes(input);
+      if (enc === 'base64') return makeBuffer(b64ToBytes(input));
+      if (enc === 'hex') {
+        return makeBuffer(
+          new Uint8Array((input.match(/.{1,2}/g) || []).map(function (x) {
+            return parseInt(x, 16);
+          }))
+        );
+      }
+      return makeBuffer(utf8Bytes(input));
     }
-    return bytesFrom(input);
+    return makeBuffer(bytesFrom(input));
   }
 
   function bufToString(buf, format) {
@@ -192,7 +217,9 @@ const String kUserApiPreloadScript = r'''
   }
 
   function md5(input) {
-    const msg = utf8Bytes(String(input));
+    const msg = typeof input === 'string'
+      ? utf8Bytes(input)
+      : bytesFrom(input == null ? '' : input);
     const total = (((msg.length + 8) >> 6) + 1) * 64;
     const buffer = new Uint8Array(total);
     buffer.set(msg);
@@ -452,10 +479,16 @@ const String kUserApiPreloadScript = r'''
     return out;
   }
 
+  // 落雪（Node crypto 语义）默认用 PKCS7 填充，ECB 同样填充。
+  function aesPadding(mode) {
+    const m = String(mode || 'aes-128-cbc').toLowerCase();
+    return m.indexOf('nopadding') < 0 && m.indexOf('no-padding') < 0;
+  }
+
   function cryptoAesEncrypt(input, mode, key, iv) {
     const m = String(mode || 'aes-128-cbc').toLowerCase();
     const useCbc = m.indexOf('cbc') >= 0;
-    const padding = useCbc || m.indexOf('pkcs7') >= 0;
+    const padding = aesPadding(m);
     return useCbc
       ? aesCbc(input, key, iv || new Uint8Array(16), false, padding)
       : aesEcb(input, key, false, padding);
@@ -464,7 +497,7 @@ const String kUserApiPreloadScript = r'''
   function cryptoAesDecrypt(input, mode, key, iv) {
     const m = String(mode || 'aes-128-cbc').toLowerCase();
     const useCbc = m.indexOf('cbc') >= 0;
-    const padding = useCbc || m.indexOf('pkcs7') >= 0;
+    const padding = aesPadding(m);
     return useCbc
       ? aesCbc(input, key, iv || new Uint8Array(16), true, padding)
       : aesEcb(input, key, true, padding);
@@ -492,33 +525,92 @@ const String kUserApiPreloadScript = r'''
     return { tag: tag, start: pos, end: pos + len };
   }
 
-  function bigFromBytes(bytes) {
-    let value = 0n;
-    for (let i = 0; i < bytes.length; i++) {
-      value = (value << 8n) | BigInt(bytes[i]);
-    }
-    return value;
+  // 注意：此 QuickJS 构建不支持 BigInt 字面量（`0n`），
+  // 因此 RSA 用「大端字节数组」自实现大数运算。
+  function bnTrim(a) {
+    let i = 0;
+    while (i < a.length - 1 && a[i] === 0) i++;
+    return i === 0 ? a : a.slice(i);
   }
 
-  function bigToBytes(value, length) {
-    const out = new Uint8Array(length);
-    let v = value;
-    for (let i = length - 1; i >= 0; i--) {
-      out[i] = Number(v & 255n);
-      v >>= 8n;
+  function bnCmp(a, b) {
+    if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
     }
-    if (v > 0n) throw new Error('RSA 结果超出密钥长度');
-    return out;
+    return 0;
   }
 
-  function modPow(base, exp, mod) {
-    let result = 1n;
-    let b = base % mod;
-    let e = exp;
-    while (e > 0n) {
-      if (e & 1n) result = (result * b) % mod;
-      b = (b * b) % mod;
-      e >>= 1n;
+  function bnSub(a, b) {
+    const out = new Uint8Array(a.length);
+    let borrow = 0;
+    for (let i = a.length - 1, j = b.length - 1; i >= 0; i--, j--) {
+      let d = a[i] - (j >= 0 ? b[j] : 0) - borrow;
+      if (d < 0) {
+        d += 256;
+        borrow = 1;
+      } else {
+        borrow = 0;
+      }
+      out[i] = d;
+    }
+    return bnTrim(out);
+  }
+
+  function bnMul(a, b) {
+    const out = new Uint32Array(a.length + b.length);
+    for (let i = a.length - 1; i >= 0; i--) {
+      const ai = a[i];
+      if (ai === 0) continue;
+      let carry = 0;
+      for (let j = b.length - 1; j >= 0; j--) {
+        const idx = i + j + 1;
+        const v = out[idx] + ai * b[j] + carry;
+        out[idx] = v & 0xff;
+        carry = v >>> 8;
+      }
+      out[i] += carry;
+    }
+    let carry = 0;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const v = out[i] + carry;
+      out[i] = v & 0xff;
+      carry = v >>> 8;
+    }
+    return bnTrim(Uint8Array.from(out));
+  }
+
+  function bnShl1Add(a, bit) {
+    const out = new Uint8Array(a.length + 1);
+    let carry = bit ? 1 : 0;
+    for (let i = a.length - 1; i >= 0; i--) {
+      const v = (a[i] << 1) | carry;
+      out[i + 1] = v & 0xff;
+      carry = v >> 8;
+    }
+    out[0] = carry;
+    return bnTrim(out);
+  }
+
+  function bnMod(a, m) {
+    let rem = new Uint8Array([0]);
+    for (let i = 0; i < a.length; i++) {
+      for (let bit = 7; bit >= 0; bit--) {
+        rem = bnShl1Add(rem, (a[i] >> bit) & 1);
+        if (bnCmp(rem, m) >= 0) rem = bnSub(rem, m);
+      }
+    }
+    return rem;
+  }
+
+  function bnModPow(base, exp, mod) {
+    let result = new Uint8Array([1]);
+    let b = bnMod(base, mod);
+    for (let i = exp.length - 1; i >= 0; i--) {
+      for (let bit = 0; bit < 8; bit++) {
+        if ((exp[i] >> bit) & 1) result = bnMod(bnMul(result, b), mod);
+        b = bnMod(bnMul(b, b), mod);
+      }
     }
     return result;
   }
@@ -531,8 +623,8 @@ const String kUserApiPreloadScript = r'''
       const nInt = first;
       const eInt = derRead(der, nInt.end);
       return {
-        n: bigFromBytes(der.slice(nInt.start, nInt.end)),
-        e: bigFromBytes(der.slice(eInt.start, eInt.end))
+        n: bnTrim(der.slice(nInt.start, nInt.end)),
+        e: bnTrim(der.slice(eInt.start, eInt.end))
       };
     }
     p = first.end;
@@ -543,8 +635,8 @@ const String kUserApiPreloadScript = r'''
     r = nInt.end;
     const eInt = derRead(der, r);
     return {
-      n: bigFromBytes(der.slice(nInt.start, nInt.end)),
-      e: bigFromBytes(der.slice(eInt.start, eInt.end))
+      n: bnTrim(der.slice(nInt.start, nInt.end)),
+      e: bnTrim(der.slice(eInt.start, eInt.end))
     };
   }
 
@@ -554,11 +646,12 @@ const String kUserApiPreloadScript = r'''
     return out;
   }
 
-  function rsaEncrypt(input, key, noPadding) {
+  function rsaEncrypt(input, key, mode) {
     const der = pemToDer(key);
     const pub = parseRsaPublicKey(der);
-    const k = Math.ceil(pub.n.toString(16).length / 2);
+    const k = pub.n.length;
     const msg = bytesFrom(input);
+    const noPadding = mode === 'noPadding' || mode === 'none' || mode === true;
     let em;
     if (noPadding) {
       if (msg.length > k) throw new Error('RSA 数据过长');
@@ -577,8 +670,10 @@ const String kUserApiPreloadScript = r'''
       em[2 + padLen] = 0;
       em.set(msg, k - msg.length);
     }
-    const c = modPow(bigFromBytes(em), pub.e, pub.n);
-    return bigToBytes(c, k);
+    const c = bnModPow(em, pub.e, pub.n);
+    const out = new Uint8Array(k);
+    out.set(c, k - c.length);
+    return out;
   }
 
   // ==================== HTTP ====================
@@ -639,13 +734,29 @@ const String kUserApiPreloadScript = r'''
       });
     }
     const timeout = typeof opts.timeout === 'number' ? opts.timeout : 20000;
+    // 二进制请求体（Buffer/ArrayBuffer/Uint8Array）用 base64 传给宿主，
+    // 宿主收到非字符串 body 时按 base64 解码，避免二进制被 String() 破坏。
+    let bodyPayload = null;
+    if (body != null) {
+      if (typeof body === 'string') {
+        bodyPayload = body;
+      } else if (
+        body instanceof Uint8Array ||
+        body instanceof ArrayBuffer ||
+        Array.isArray(body)
+      ) {
+        bodyPayload = bytesToB64(bytesFrom(body));
+      } else {
+        bodyPayload = String(body);
+      }
+    }
     const res = await bridge(
       'http',
       {
         url: url,
         method: opts.method || 'GET',
         headers: headers,
-        body: body == null ? null : String(body),
+        body: bodyPayload,
         binary: opts.binary === true,
         timeout: timeout
       },
@@ -654,8 +765,119 @@ const String kUserApiPreloadScript = r'''
     return makeResponse(res);
   }
 
-  function request(url, options, callback) {
-    const task = httpFetch(url, options);
+  function onShowMessage(message) {
+    return bridge('showMessage', { message: String(message) }, 5000);
+  }
+
+  // ==================== 浏览器兼容小工具 ====================
+
+  if (typeof globalThis.btoa !== 'function') {
+    globalThis.btoa = function (str) {
+      const s = String(str);
+      const bytes = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 0xff;
+      return bytesToB64(bytes);
+    };
+  }
+  if (typeof globalThis.atob !== 'function') {
+    globalThis.atob = function (str) {
+      const bytes = b64ToBytes(String(str));
+      let out = '';
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+      return out;
+    };
+  }
+  if (typeof globalThis.TextEncoder !== 'function') {
+    globalThis.TextEncoder = function () {};
+    globalThis.TextEncoder.prototype.encode = function (str) {
+      return utf8Bytes(String(str));
+    };
+  }
+  if (typeof globalThis.TextDecoder !== 'function') {
+    globalThis.TextDecoder = function () {};
+    globalThis.TextDecoder.prototype.decode = function (buf) {
+      return bytesToUtf8(bytesFrom(buf));
+    };
+  }
+
+  // ==================== 对外 API ====================
+
+  const utils = {
+    crypto: {
+      md5: md5,
+      aesEncrypt: cryptoAesEncrypt,
+      aesDecrypt: cryptoAesDecrypt,
+      rsaEncrypt: function (buffer, key, mode) {
+        return rsaEncrypt(buffer, key, mode);
+      },
+      randomBytes: randomBytes
+    },
+    buffer: {
+      from: bufferFrom,
+      bufToString: bufToString
+    },
+    zlib: {
+      inflate: function (buf) {
+        const b64 = bytesToB64(bytesFrom(buf));
+        const out = syncBridge('zlibInflate', { data: b64 });
+        if (out && out.indexOf('error:') === 0) throw new Error(out.slice(6));
+        if (out) return makeBuffer(b64ToBytes(out));
+        // 宿主不支持同步桥时退回异步（返回 Promise）
+        return bridge('zlibInflate', { data: b64 }, 20000).then(function (res) {
+          return makeBuffer(b64ToBytes(res.value));
+        });
+      },
+      deflate: function (buf) {
+        const b64 = bytesToB64(bytesFrom(buf));
+        const out = syncBridge('zlibDeflate', { data: b64 });
+        if (out && out.indexOf('error:') === 0) throw new Error(out.slice(6));
+        if (out) return makeBuffer(b64ToBytes(out));
+        return bridge('zlibDeflate', { data: b64 }, 20000).then(function (res) {
+          return makeBuffer(b64ToBytes(res.value));
+        });
+      }
+    },
+    str2b64: function (str) {
+      return bytesToB64(utf8Bytes(str));
+    },
+    b642buf: function (str) {
+      return b64ToBytes(str);
+    }
+  };
+
+  // LX 的 request：callback(err, resp, body)，resp.body 为字符串。
+  function lxRequest(url, options, callback) {
+    const opts = options || {};
+    let headers = {};
+    const rawHeaders = opts.headers || {};
+    for (const key in rawHeaders) {
+      if (Object.prototype.hasOwnProperty.call(rawHeaders, key)) {
+        headers[key] = rawHeaders[key];
+      }
+    }
+    let body = opts.body;
+    if (body == null && opts.formData && typeof opts.formData === 'object') {
+      const boundary = '----md3FormBoundary' + Math.random().toString(16).slice(2);
+      const lines = [];
+      Object.keys(opts.formData).forEach(function (key) {
+        const value = opts.formData[key];
+        lines.push('--' + boundary);
+        lines.push('Content-Disposition: form-data; name="' + key + '"');
+        lines.push('');
+        lines.push(value == null ? '' : String(value));
+      });
+      lines.push('--' + boundary + '--');
+      lines.push('');
+      body = lines.join('\r\n');
+      headers['content-type'] = 'multipart/form-data; boundary=' + boundary;
+    }
+    const task = httpFetch(url, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: body,
+      form: opts.form,
+      timeout: opts.timeout
+    });
     if (typeof callback === 'function') {
       task.then(
         function (res) {
@@ -670,38 +892,44 @@ const String kUserApiPreloadScript = r'''
     return task;
   }
 
-  function onShowMessage(message) {
-    return bridge('showMessage', { message: String(message) }, 5000);
-  }
-
-  // ==================== 对外 API ====================
-
-  const utils = {
-    crypto: {
-      md5: md5,
-      aesEncrypt: cryptoAesEncrypt,
-      aesDecrypt: cryptoAesDecrypt,
-      rsaEncrypt: function (buffer, key) {
-        return rsaEncrypt(buffer, key, true);
-      },
-      randomBytes: randomBytes
-    },
-    buffer: {
-      from: bufferFrom,
-      bufToString: bufToString
-    },
-    str2b64: function (str) {
-      return bytesToB64(utf8Bytes(str));
-    },
-    b642buf: function (str) {
-      return b64ToBytes(str);
-    }
+  const EVENT_NAMES = {
+    request: 'request',
+    inited: 'inited',
+    updateAlert: 'updateAlert'
   };
+
+  const handlers = {};
+
+  function lxSend(name, data) {
+    if (name === EVENT_NAMES.inited) {
+      globalThis.__md3LxInited = data && typeof data === 'object' ? data : { sources: {} };
+      return Promise.resolve(true);
+    }
+    if (name === EVENT_NAMES.request) {
+      // 老脚本通过 send(request, { source, action, data }) 回包
+      const task = globalThis.__md3LxPending;
+      if (task) {
+        const payload = data || {};
+        if (payload.action == null || payload.action === task.action) {
+          globalThis.__md3LxPending = null;
+          if (payload.error) task.reject(payload.error);
+          else task.resolve(payload.data === undefined ? payload : payload.data);
+        }
+        return Promise.resolve(true);
+      }
+    }
+    if (typeof handlers[name] === 'function') {
+      try {
+        handlers[name](data);
+      } catch (e) {}
+    }
+    return Promise.resolve(true);
+  }
 
   const userApi = {
     __md3: true,
     httpFetch: httpFetch,
-    request: request,
+    request: lxRequest,
     cryptoMd5: md5,
     cryptoAesEncrypt: cryptoAesEncrypt,
     cryptoAesDecrypt: cryptoAesDecrypt,
@@ -720,22 +948,34 @@ const String kUserApiPreloadScript = r'''
 
   globalThis.userApi = userApi;
 
-  const handlers = {};
   globalThis.lx = {
-    ...userApi,
-    EVENT_NAMES: { request: 'request', inited: 'inited' },
+    __md3: true,
+    EVENT_NAMES: EVENT_NAMES,
     on: function (name, handler) {
       handlers[name] = handler;
+      return true;
     },
-    send: function (name, data) {
-      if (name === 'inited') globalThis.__md3Inited = data;
-      if (typeof handlers[name] === 'function') {
-        try {
-          handlers[name](data);
-        } catch (e) {}
-      }
-      return Promise.resolve(true);
-    }
+    send: lxSend,
+    request: lxRequest,
+    utils: utils,
+    env: 'mobile',
+    version: '2.0.0',
+    currentScriptInfo: {
+      name: '',
+      description: '',
+      version: '1.0.0',
+      author: '',
+      homepage: '',
+      rawScript: ''
+    },
+    httpFetch: httpFetch,
+    cryptoMd5: md5,
+    cryptoAesEncrypt: cryptoAesEncrypt,
+    cryptoAesDecrypt: cryptoAesDecrypt,
+    cryptoRsaEncrypt: rsaEncrypt,
+    base64Encode: userApi.base64Encode,
+    base64Decode: userApi.base64Decode,
+    onShowMessage: onShowMessage
   };
 
   globalThis.__md3Invoke = async function (name, args) {
@@ -755,8 +995,130 @@ const String kUserApiPreloadScript = r'''
     return await fn.apply(holder, args || []);
   };
 
+  globalThis.__md3LxInvoke = function (action, sourceKey, musicInfo, quality) {
+    const inited = globalThis.__md3LxInited;
+    const sources = (inited && inited.sources) || {};
+    const src = sources[sourceKey];
+    if (!src) return Promise.reject(new Error('音源缺少平台 ' + sourceKey));
+    const actions = src.actions || [];
+    if (actions.indexOf(action) < 0) {
+      return Promise.reject(new Error('音源不支持 ' + action + ' 能力'));
+    }
+    const handler = handlers[EVENT_NAMES.request];
+    if (typeof handler !== 'function') {
+      return Promise.reject(new Error('音源未注册 request 处理器'));
+    }
+    // info 同时兼容两种写法：老脚本直接把 info 当音乐信息用，
+    // 2.x 模板则是 info.musicInfo + info.type。
+    const info = {};
+    if (musicInfo && typeof musicInfo === 'object') {
+      for (const key in musicInfo) info[key] = musicInfo[key];
+    }
+    info.musicInfo = musicInfo && typeof musicInfo === 'object' ? musicInfo : {};
+    if (action === 'musicUrl') info.type = quality;
+
+    return new Promise(function (resolve, reject) {
+      let settled = false;
+      const finish = function (ok, data, error) {
+        if (settled) return;
+        settled = true;
+        if (globalThis.__md3LxPending === task) globalThis.__md3LxPending = null;
+        if (ok) {
+          resolve(data);
+        } else {
+          reject(error instanceof Error ? error : new Error(String(error || '音源调用失败')));
+        }
+      };
+      const task = {
+        action: action,
+        resolve: function (data) {
+          finish(true, data);
+        },
+        reject: function (error) {
+          finish(false, null, error);
+        }
+      };
+      globalThis.__md3LxPending = task;
+      let ret;
+      try {
+        ret = handler({ source: sourceKey, action: action, info: info });
+      } catch (e) {
+        finish(false, null, e);
+        return;
+      }
+      if (ret && typeof ret.then === 'function') {
+        ret.then(
+          function (data) {
+            finish(true, data);
+          },
+          function (error) {
+            finish(false, null, error);
+          }
+        );
+      } else if (ret !== undefined) {
+        finish(true, ret);
+      }
+      setTimeout(function () {
+        if (!settled) finish(false, null, new Error('音源响应超时'));
+      }, 30000);
+    });
+  };
+
+  function md3SendResult(id, ok, data, error) {
+    if (!nativeSend) return;
+    let json;
+    try {
+      json = JSON.stringify({
+        type: 'invokeResult',
+        id: id,
+        ok: ok,
+        data: ok ? (data === undefined ? null : data) : null,
+        error: ok ? null : String(error || '未知错误')
+      });
+    } catch (e) {
+      json = JSON.stringify({
+        type: 'invokeResult',
+        id: id,
+        ok: false,
+        data: null,
+        error: '返回值无法序列化: ' + (e && e.message)
+      });
+    }
+    try {
+      nativeSend('md3', json);
+    } catch (e) {}
+  }
+
+  globalThis.__md3StartInvoke = function (id, kind, payload) {
+    let task;
+    try {
+      if (kind === 'lx') {
+        task = globalThis.__md3LxInvoke(
+          payload.action,
+          payload.source,
+          payload.musicInfo,
+          payload.quality
+        );
+      } else {
+        task = globalThis.__md3Invoke(payload.name, payload.args);
+      }
+    } catch (e) {
+      task = Promise.reject(e);
+    }
+    Promise.resolve(task).then(
+      function (data) {
+        md3SendResult(id, true, data, null);
+      },
+      function (error) {
+        const message = (error && (error.message || error.stack)) || String(error);
+        md3SendResult(id, false, null, message);
+      }
+    );
+    return true;
+  };
+
   globalThis.__md3Probe = function () {
-    const out = { name: null, functions: [], qualities: [] };
+    const out = { name: null, functions: [], qualities: [], lx: null };
     const add = function (name) {
       if (out.functions.indexOf(name) < 0) out.functions.push(name);
     };
@@ -774,8 +1136,12 @@ const String kUserApiPreloadScript = r'''
       'getCover', 'pic', 'getRank', 'getRankList', 'getRecommend',
       'getDailyRecommend', 'getPlaylist', 'getFeatured', 'getFeaturedPlaylists'
     ];
-    for (const name of names) {
-      if (typeof globalThis[name] === 'function') add(name);
+    for (let i = 0; i < names.length; i++) {
+      if (typeof globalThis[names[i]] === 'function') add(names[i]);
+    }
+    const inited = globalThis.__md3LxInited;
+    if (inited && inited.sources && Object.keys(inited.sources).length > 0) {
+      out.lx = { sources: inited.sources };
     }
     return out;
   };

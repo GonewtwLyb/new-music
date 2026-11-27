@@ -1,4 +1,6 @@
 import '../../core/layout/adaptive_navigator.dart';
+import '../../core/source/source_manager.dart';
+import '../../widgets/lx_platform_bar.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dpad/dpad.dart';
 import 'package:material_ui/material_ui.dart';
@@ -58,14 +60,16 @@ class _MusicExploreSectionsState extends State<MusicExploreSections> {
 
   @override
   Widget build(BuildContext context) {
+    final isScriptMode = context.watch<SourceManager>().isScriptMode;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // 「探索音乐」入口区已移除：它只是「热门歌单 / 排行榜」两个跳转按钮，
-        // 而这两个目标各自在下方的区块标题右侧就是「查看全部」，入口重复。
-        // 删掉后上方直接进入主题歌单，纵向省掉约 88dp。
-        _buildThemeSection(),
+        // 换源模式：歌单/排行榜由落雪内置平台提供，这里给出平台切换入口。
+        // 切换后 Provider 会自行重拉歌单与榜单，两个区块靠 Selector 自动刷新。
+        if (isScriptMode) const LxPlatformBar(),
+        // 主题歌单是酷狗专有栏目，换源模式下不展示，避免目录来源混杂。
+        if (!isScriptMode) _buildThemeSection(),
         _buildPlaylistSection(),
         _buildRankSection(),
         const Gap(AppSpacing.sm),

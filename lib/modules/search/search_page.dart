@@ -26,6 +26,7 @@ import '../../services/kugou_api/kugou_api_client.dart';
 import '../../services/kugou_api/kugou_models.dart';
 import '../../widgets/pinchable_grid_view.dart';
 import '../../widgets/playlist_cover_hero.dart';
+import '../../widgets/lx_platform_bar.dart';
 import '../../widgets/song_list_item.dart';
 import '../album/album_detail_page.dart';
 import '../artist/artist_detail_page.dart';
@@ -457,40 +458,56 @@ class _SearchPageState extends State<SearchPage>
   }
 
   Widget _buildSearchResults() {
-    return TabBarView(
-      controller: _tabController,
-      physics: const TabSnapPhysics(),
+    return Column(
       children: [
-        TvScrollRegion(
-          memoryKey: 'tv/search-song',
-          horizontalEdge: DpadEdgeBehavior.leave,
-          child: _buildSongResults(),
+        // 换源模式：搜索由落雪内置平台提供，非换源模式不显示。
+        LxPlatformBar(
+          onChanged: (_) {
+            if (_query.isNotEmpty &&
+                (_currentSearchType == 'song' ||
+                    _currentSearchType == 'special')) {
+              _performSearchByType(_query, _currentSearchType);
+            }
+          },
         ),
-        TvScrollRegion(
-          memoryKey: 'tv/search-album',
-          horizontalEdge: DpadEdgeBehavior.leave,
-          child: _buildAlbumResults(),
-        ),
-        TvScrollRegion(
-          memoryKey: 'tv/search-artist',
-          horizontalEdge: DpadEdgeBehavior.leave,
-          child: _buildArtistResults(),
-        ),
-        TvScrollRegion(
-          memoryKey: 'tv/search-playlist',
-          horizontalEdge: DpadEdgeBehavior.leave,
-          child: _buildPlaylistResults(),
-        ),
-        // 云盘结果页（随搜索页「云盘」tab 一并下线，入口仍在我的 → 云盘）：
-        // TvScrollRegion(
-        //   memoryKey: 'tv/search-cloud',
-        //   horizontalEdge: DpadEdgeBehavior.leave,
-        //   child: _buildCloudResults(),
-        // ),
-        TvScrollRegion(
-          memoryKey: 'tv/search-lyric',
-          horizontalEdge: DpadEdgeBehavior.leave,
-          child: _buildLyricResults(),
+        Expanded(
+          child: TabBarView(
+            controller: _tabController,
+            physics: const TabSnapPhysics(),
+            children: [
+              TvScrollRegion(
+                memoryKey: 'tv/search-song',
+                horizontalEdge: DpadEdgeBehavior.leave,
+                child: _buildSongResults(),
+              ),
+              TvScrollRegion(
+                memoryKey: 'tv/search-album',
+                horizontalEdge: DpadEdgeBehavior.leave,
+                child: _buildAlbumResults(),
+              ),
+              TvScrollRegion(
+                memoryKey: 'tv/search-artist',
+                horizontalEdge: DpadEdgeBehavior.leave,
+                child: _buildArtistResults(),
+              ),
+              TvScrollRegion(
+                memoryKey: 'tv/search-playlist',
+                horizontalEdge: DpadEdgeBehavior.leave,
+                child: _buildPlaylistResults(),
+              ),
+              // 云盘结果页（随搜索页「云盘」tab 一并下线，入口仍在我的 → 云盘）：
+              // TvScrollRegion(
+              //   memoryKey: 'tv/search-cloud',
+              //   horizontalEdge: DpadEdgeBehavior.leave,
+              //   child: _buildCloudResults(),
+              // ),
+              TvScrollRegion(
+                memoryKey: 'tv/search-lyric',
+                horizontalEdge: DpadEdgeBehavior.leave,
+                child: _buildLyricResults(),
+              ),
+            ],
+          ),
         ),
       ],
     );

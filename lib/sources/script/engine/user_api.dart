@@ -35,6 +35,12 @@ class UserApiBridge {
       case 'base64Decode':
         final text = payload['text']?.toString() ?? '';
         return {'value': utf8.decode(base64Decode(text), allowMalformed: true)};
+      case 'zlibInflate':
+        final data = base64Decode(payload['data']?.toString() ?? '');
+        return {'value': base64Encode(const ZLibCodec().decode(data))};
+      case 'zlibDeflate':
+        final data = base64Decode(payload['data']?.toString() ?? '');
+        return {'value': base64Encode(const ZLibCodec().encode(data))};
       default:
         throw StateError('未知桥接类型: $type');
     }
@@ -64,11 +70,12 @@ class UserApiBridge {
 
     final body = payload['body'];
     if (body != null) {
-      if (body is String) {
-        request.add(utf8.encode(body));
-      } else {
-        request.add(base64Decode(body.toString()));
-      }
+      final bytes = body is String
+          ? utf8.encode(body)
+          : base64Decode(body.toString());
+      // 显式设置长度，避免部分接口拒绝 chunked 请求体。
+      request.contentLength = bytes.length;
+      request.add(bytes);
     }
 
     final response = await request.close().timeout(timeout);

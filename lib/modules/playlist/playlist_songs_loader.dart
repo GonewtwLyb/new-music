@@ -6,6 +6,7 @@ import '../../data/models/song.dart';
 import '../../data/repositories/favorite_lists_cache.dart';
 import '../../providers/kugou_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
+import '../../sources/lx/lx_catalog.dart';
 import '../../utils/playlist_song_sort.dart';
 
 /// 歌单歌曲加载结果。[apiSucceeded] 用于区分「空歌单」与「网络失败」；
@@ -65,6 +66,22 @@ class PlaylistSongsLoader {
     final api = KugouApiClient();
     final isLoggedIn = api.isLoggedIn;
     final fetchListid = playlist.subscribedListId ?? playlist.listCreateListid;
+
+    // 换源模式：落雪平台歌单直接由内置平台模块提供，不走酷狗接口。
+    final lxRef = isAlbum ? null : parseLxRef(playlist.id, 'lxpl');
+    final lxCatalog = lxRef == null ? null : lxCatalogFor(lxRef.platform);
+    if (lxRef != null && lxCatalog != null) {
+      try {
+        final songs = await lxCatalog.playlistSongs(lxRef.rawId, limit: 200);
+        final filtered = songs
+            .where((song) => song.title.isNotEmpty && song.title != '-')
+            .toList();
+        // 请求成功即视为 API 成功：空歌单不应被当成网络失败提示重试。
+        return PlaylistSongsResult(filtered, true);
+      } catch (_) {
+        return const PlaylistSongsResult([], false);
+      }
+    }
 
     List<Song> all = [];
     bool apiSucceeded = false;

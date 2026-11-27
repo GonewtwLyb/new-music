@@ -15,7 +15,10 @@ import '../services/kugou_api/lyric_lookup_result.dart';
 import '../services/kugou_api/kugou_models.dart';
 import '../core/source/music_source.dart';
 import '../core/source/song_identity.dart';
+import '../core/source/source_capabilities.dart';
 import '../core/source/source_manager.dart';
+import '../sources/lx/lx_catalog.dart';
+import '../sources/lx/lx_platform.dart';
 import 'lyric_request_lifecycle.dart';
 
 /// 待处理的二次安全验证请求（签到/登录遇 error_code=20028 时产生）。
@@ -94,6 +97,42 @@ class KugouProvider extends ChangeNotifier {
   KugouProvider({bool registerDeviceOnStart = true}) {
     _loadLocalSignedDays();
     if (registerDeviceOnStart) _autoConnect();
+    _bindSourceMode();
+  }
+
+  bool? _lastScriptMode;
+
+  /// 目录来源随播放模式切换：酷狗模式用酷狗，换源模式用内置平台（kw/tx/wy/mg）。
+  ///
+  /// 模式在会话中被切换（或在启动时恢复）后，之前缓存的搜索/榜单/歌单都是
+  /// 另一个来源的数据，必须丢弃并重新拉取，否则页面会一直显示旧数据。
+  void _bindSourceMode() {
+    _lastScriptMode = SourceManager.instance.isScriptMode;
+    SourceManager.instance.addListener(_onSourceModeChanged);
+  }
+
+  void _onSourceModeChanged() {
+    final isScript = SourceManager.instance.isScriptMode;
+    if (isScript == _lastScriptMode) return;
+    _lastScriptMode = isScript;
+
+    _searchResults = null;
+    _searchResultsByType.clear();
+    _searchCache.clear();
+    _lastSearchKeyword = null;
+    _rankList = null;
+    _rankSongs = [];
+    _rankSongsKey = null;
+    _playlistList = [];
+    _playlistCategory = null;
+    _dataTimestamps.remove('rankList');
+    _dataTimestamps.remove('playlist');
+    notifyListeners();
+
+    // ignore: discarded_futures
+    getRankList(forceRefresh: true);
+    // ignore: discarded_futures
+    getPlaylist(page: 1, forceRefresh: true);
   }
 
   Future<void> _loadLocalSignedDays() async {
@@ -218,6 +257,44 @@ class KugouProvider extends ChangeNotifier {
   String? _rankSongsKey;
   int _rankSongsRequestGeneration = 0;
   List<KugouSongDetail> _currentPlaylistSongs = [];
+
+  // ==================== 换源模式：落雪内置平台目录 ====================
+  //
+  // 与落雪（LX）一致：搜索 / 排行榜 / 歌单等「目录」由内置平台模块提供，
+  // 自定义脚本只负责取链、歌词与封面。酷狗平台直接复用 App 自己的后端，
+  // 因此这里只对 kw/tx/wy/mg 生效。
+  LxPlatform _lxPlatform = LxPlatform.kuwo;
+
+  LxPlatform get lxPlatform => _lxPlatform;
+
+  /// 当前是否由落雪内置平台提供目录（仅换源模式，且平台不是酷狗）。
+  bool get lxCatalogActive =>
+      SourceManager.instance.isScriptMode && _lxPlatform.hasBuiltinCatalog;
+
+  void setLxPlatform(LxPlatform platform) {
+    if (_lxPlatform == platform) return;
+    _lxPlatform = platform;
+    _searchResults = null;
+    // 专辑/歌手结果仍来自酷狗，不随平台切换失效；只清掉由平台提供的两类。
+    _searchResultsByType.remove('song');
+    _searchResultsByType.remove('special');
+    _searchCache.clear();
+    _lastSearchKeyword = null;
+    _rankList = null;
+    _rankSongs = [];
+    _rankSongsKey = null;
+    _playlistList = [];
+    _playlistCategory = null;
+    _dataTimestamps.remove('rankList');
+    _dataTimestamps.remove('playlist');
+    notifyListeners();
+
+    // 切换后立即换成新平台的榜单与歌单，各页面监听 Provider 自动刷新。
+    // ignore: discarded_futures
+    getRankList(forceRefresh: true);
+    // ignore: discarded_futures
+    getPlaylist(page: 1, forceRefresh: true);
+  }
 
   /// 手机验证码登录时，手机号绑定多个账号的待选择候选列表。
   List<KugouLoginAccount> _pendingLoginAccounts = [];
@@ -709,6 +786,10 @@ class KugouProvider extends ChangeNotifier {
         albumName: song.album,
         duration: song.duration.inSeconds,
         artworkUri: song.artworkUri,
+        albumId: song.albumId,
+        artistId: song.artistId,
+        albumAudioId: song.albumAudioId,
+        fileId: song.fileId,
         songId: song.sourceId,
       );
 
@@ -721,16 +802,58 @@ class KugouProvider extends ChangeNotifier {
         description: card.description,
       );
 
+  /// 落雪平台歌单 → 现有 UI 用的歌单卡。
+  /// id 里编码平台，详情页才能路由回对应平台模块。
+  KugouPlaylistBrief _lxPlaylistToBrief(LxPlaylist playlist) {
+    final id = encodeLxPlaylistId(_lxPlatform, playlist.id);
+    return KugouPlaylistBrief(
+      id: id,
+      globalCollectionId: id,
+      name: playlist.name,
+      coverUrl: playlist.coverUrl,
+      songCount: playlist.songCount,
+      description: playlist.creator,
+    );
+  }
+
   Future<void> search(String keywords, {String type = 'song'}) async {
-    if (SourceManager.instance.isScriptMode) {
-      if (type != 'song') {
-        // 换源脚本契约只保证歌曲搜索；其他类型直接返回空，避免误打酷狗接口。
-        _searchResults = const KugouSearchResult(songs: [], total: 0);
+    // 换源模式：搜索 / 歌单搜索由落雪内置平台模块提供。
+    final lxCatalog = lxCatalogActive ? lxCatalogFor(_lxPlatform) : null;
+    if (lxCatalog != null && (type == 'song' || type == 'special')) {
+      _beginLoading();
+      _error = null;
+      try {
+        if (type == 'song') {
+          final songs = await lxCatalog.search(keywords);
+          final detail = songs.map(_scriptSongToDetail).toList();
+          _searchResults = KugouSearchResult(
+            songs: detail,
+            total: detail.length,
+          );
+        } else {
+          final playlists = await lxCatalog.searchPlaylists(keywords);
+          final briefs = playlists.map(_lxPlaylistToBrief).toList();
+          _searchResults = KugouSearchResult(
+            playlists: briefs,
+            total: briefs.length,
+          );
+        }
         _searchResultsByType[type] = _searchResults!;
-        _error = null;
-        notifyListeners();
-        return;
+        _lastSearchKeyword = keywords;
+      } catch (e) {
+        _error = e.toString();
+        _searchResults = type == 'song'
+            ? const KugouSearchResult(songs: [], total: 0)
+            : const KugouSearchResult(playlists: [], total: 0);
       }
+      _endLoading();
+      return;
+    }
+
+    // 落雪（LX）自定义源只负责取链/歌词/封面，没有目录能力；
+    // 只有明确声明了搜索能力的历史脚本才接管单曲搜索，其余情况
+    // （含换源模式）一律使用内置酷狗，保证搜索体验与酷狗模式一致。
+    if (type == 'song' && SourceManager.instance.scriptServes(Cap.search)) {
       _beginLoading();
       _error = null;
       try {
@@ -855,12 +978,55 @@ class KugouProvider extends ChangeNotifier {
 
   /// 加载搜索结果的下一页
   Future<void> loadMoreSearchResults({required String type}) async {
-    if (SourceManager.instance.isScriptMode && type != 'song') return;
     if (_isLoading || _lastSearchKeyword == null) return;
     _isLoading = true;
     notifyListeners();
     try {
-      if (type == 'album') {
+      final lxCatalog = lxCatalogActive ? lxCatalogFor(_lxPlatform) : null;
+      if (lxCatalog != null && (type == 'song' || type == 'special')) {
+        final current = _searchResultsByType[type];
+        if (type == 'song') {
+          final currentCount = current?.songs.length ?? 0;
+          final nextPage = (currentCount ~/ 30) + 1;
+          final songs = await lxCatalog.search(
+            _lastSearchKeyword!,
+            page: nextPage,
+          );
+          final existing = current?.songs ?? const <KugouSongDetail>[];
+          final existingIds = existing.map((s) => s.hash).toSet();
+          final merged = [
+            ...existing,
+            ...songs
+                .map(_scriptSongToDetail)
+                .where((s) => !existingIds.contains(s.hash)),
+          ];
+          _searchResults = KugouSearchResult(
+            songs: merged,
+            total: merged.length,
+          );
+          _searchResultsByType[type] = _searchResults!;
+        } else {
+          final currentCount = current?.playlists.length ?? 0;
+          final nextPage = (currentCount ~/ 30) + 1;
+          final playlists = await lxCatalog.searchPlaylists(
+            _lastSearchKeyword!,
+            page: nextPage,
+          );
+          final existing = current?.playlists ?? const <KugouPlaylistBrief>[];
+          final existingIds = existing.map((p) => p.id).toSet();
+          final merged = [
+            ...existing,
+            ...playlists
+                .map(_lxPlaylistToBrief)
+                .where((p) => !existingIds.contains(p.id)),
+          ];
+          _searchResults = KugouSearchResult(
+            playlists: merged,
+            total: merged.length,
+          );
+          _searchResultsByType[type] = _searchResults!;
+        }
+      } else if (type == 'album') {
         final current = _searchResultsByType[type];
         final currentCount = current?.albums.length ?? 0;
         final nextPage = (currentCount ~/ 20) + 1;
@@ -907,7 +1073,7 @@ class KugouProvider extends ChangeNotifier {
       } else if (type == 'artist') {
         // 综合搜索不分页，歌手结果一次性返回
         // 不做加载更多
-      } else if (SourceManager.instance.isScriptMode) {
+      } else if (SourceManager.instance.scriptServes(Cap.search)) {
         final current = _searchResultsByType[type];
         final currentCount = current?.songs.length ?? 0;
         final nextPage = (currentCount ~/ 30) + 1;
@@ -989,7 +1155,35 @@ class KugouProvider extends ChangeNotifier {
   }
 
   Future<void> getRankList({bool forceRefresh = false}) async {
-    if (SourceManager.instance.isScriptMode) {
+    // 换源模式：排行榜列表由落雪内置平台提供。
+    final lxCatalog = lxCatalogActive ? lxCatalogFor(_lxPlatform) : null;
+    if (lxCatalog != null) {
+      if (!forceRefresh && _isDataFresh('rankList')) return;
+      _beginLoading();
+      _error = null;
+      try {
+        final boards = await lxCatalog.boards();
+        _rankList = KugouRankList(
+          ranks: boards
+              .map(
+                (board) => KugouRank(
+                  id: encodeLxBoardId(_lxPlatform, board.id),
+                  name: board.name,
+                  coverUrl: board.coverUrl,
+                  songCount: board.songCount,
+                ),
+              )
+              .toList(),
+        );
+        _dataTimestamps['rankList'] = DateTime.now();
+      } catch (e) {
+        _error = e.toString();
+      }
+      _endLoading();
+      notifyListeners();
+      return;
+    }
+    if (SourceManager.instance.scriptServes(Cap.rankList)) {
       _beginLoading();
       _error = null;
       try {
@@ -1032,7 +1226,7 @@ class KugouProvider extends ChangeNotifier {
   }
 
   Future<void> getRecommendDaily({bool forceRefresh = false}) async {
-    if (SourceManager.instance.isScriptMode) {
+    if (SourceManager.instance.scriptServes(Cap.dailyPublic)) {
       _beginLoading();
       _error = null;
       try {
@@ -1106,6 +1300,19 @@ class KugouProvider extends ChangeNotifier {
     bool forceRefresh = false,
     void Function(KugouLyric lyric)? onProgress,
   }) async {
+    // 换源模式：歌词由落雪内置平台原生获取，自定义脚本只负责播放链接。
+    // 非 LX 歌曲 id 会立即返回 null，不产生额外请求。
+    final lxLyric = await lxLyricForSong(hash);
+    if (lxLyric != null && lxLyric.isNotEmpty) {
+      final lyric = KugouLyric(
+        content: lxLyric,
+        decodedContent: lxLyric,
+      );
+      _lyric = lyric;
+      _lyricSongId = hash;
+      notifyListeners();
+      return LyricLookupResult.found(lyric);
+    }
     final scriptLyric = await SourceManager.instance.getScriptLyric(
       hash,
       songName: songName,
@@ -1392,7 +1599,26 @@ class KugouProvider extends ChangeNotifier {
   }
 
   Future<void> getPlaylistSongs(String globalCollectionId) async {
-    if (SourceManager.instance.isScriptMode) {
+    // 换源模式：落雪平台歌单详情（id 由 encodeLxPlaylistId 编码了平台）。
+    final lxRef = parseLxRef(globalCollectionId, 'lxpl');
+    final lxCatalog = lxRef == null ? null : lxCatalogFor(lxRef.platform);
+    if (lxRef != null && lxCatalog != null) {
+      _beginLoading();
+      _error = null;
+      try {
+        final songs = await lxCatalog.playlistSongs(lxRef.rawId, limit: 200);
+        _playlistSongs = KugouPlaylistSongs(
+          songs: songs.map(_scriptSongToDetail).toList(),
+          total: songs.length,
+        );
+      } catch (e) {
+        _error = e.toString();
+      }
+      _endLoading();
+      notifyListeners();
+      return;
+    }
+    if (SourceManager.instance.scriptServes(Cap.playlistDetail)) {
       _beginLoading();
       _error = null;
       try {
@@ -1595,7 +1821,23 @@ class KugouProvider extends ChangeNotifier {
     int page = 1,
     bool forceRefresh = false,
   }) async {
-    if (SourceManager.instance.isScriptMode) {
+    // 换源模式：推荐歌单由落雪内置平台提供（平台无分类时忽略 categoryId）。
+    final lxCatalog = lxCatalogActive ? lxCatalogFor(_lxPlatform) : null;
+    if (lxCatalog != null) {
+      if (!forceRefresh && page == 1 && _isDataFresh('playlist')) return;
+      try {
+        final playlists = await lxCatalog.featuredPlaylists(page: page);
+        _playlistList = playlists.map(_lxPlaylistToBrief).toList();
+        _playlistCategory = KugouPlaylistCategory(
+          playlistList: _playlistList,
+          hasNext: false,
+        );
+        _dataTimestamps['playlist'] = DateTime.now();
+        notifyListeners();
+      } catch (_) {}
+      return;
+    }
+    if (SourceManager.instance.scriptServes(Cap.featured)) {
       try {
         final cards = await SourceManager.instance.getFeaturedPlaylists(
           page: page,
@@ -2826,7 +3068,33 @@ class KugouProvider extends ChangeNotifier {
         _isDataFresh(freshnessKey)) {
       return;
     }
-    if (SourceManager.instance.isScriptMode) {
+    // 换源模式：落雪平台榜单（id 由 encodeLxBoardId 编码了平台）。
+    final lxRef = parseLxRef(rankId, 'lxboard');
+    final lxCatalog = lxRef == null ? null : lxCatalogFor(lxRef.platform);
+    if (lxRef != null && lxCatalog != null) {
+      final requestGeneration = ++_rankSongsRequestGeneration;
+      if (page == 1) {
+        _rankSongs = [];
+      }
+      _rankSongsKey = rankKey;
+      _beginLoading();
+      _error = null;
+      try {
+        final songs = await lxCatalog.boardSongs(lxRef.rawId, limit: 200);
+        if (requestGeneration == _rankSongsRequestGeneration) {
+          _rankSongs = songs.map(_scriptSongToDetail).toList();
+          _dataTimestamps[freshnessKey] = DateTime.now();
+        }
+      } catch (e) {
+        if (requestGeneration == _rankSongsRequestGeneration) {
+          _error = e.toString();
+        }
+      }
+      _endLoading();
+      notifyListeners();
+      return;
+    }
+    if (SourceManager.instance.scriptServes(Cap.playlistDetail)) {
       _beginLoading();
       _error = null;
       try {
@@ -2916,6 +3184,29 @@ class KugouProvider extends ChangeNotifier {
   }) async {
     final freshnessKey = 'playlistTrackAll_$id';
     if (!forceRefresh && page == 1 && _isDataFresh(freshnessKey)) return;
+
+    // 换源模式：内置平台歌单直接走 LX 目录。
+    final lxRef = parseLxRef(id, 'lxpl');
+    final lxCatalog = lxRef == null ? null : lxCatalogFor(lxRef.platform);
+    if (lxRef != null && lxCatalog != null) {
+      _beginLoading();
+      _error = null;
+      try {
+        final songs = await lxCatalog.playlistSongs(
+          lxRef.rawId,
+          page: 1,
+          limit: 200,
+        );
+        _currentPlaylistSongs =
+            songs.map(_scriptSongToDetail).toList(growable: false);
+        _dataTimestamps[freshnessKey] = DateTime.now();
+      } catch (e) {
+        _error = e.toString();
+      }
+      _endLoading();
+      return;
+    }
+
     _beginLoading();
     _error = null;
     try {
@@ -3613,6 +3904,7 @@ class KugouProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    SourceManager.instance.removeListener(_onSourceModeChanged);
     _hotSearch.dispose();
     super.dispose();
   }

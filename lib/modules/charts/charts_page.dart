@@ -15,6 +15,7 @@ import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
 import '../../widgets/pinchable_grid_view.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
+import '../../widgets/lx_platform_bar.dart';
 import '../../widgets/song_list_item.dart';
 import '../player/secondary_mini_player.dart';
 
@@ -68,11 +69,20 @@ class _ChartsPageState extends State<ChartsPage> {
           const Gap(AppSpacing.xs),
         ],
       ),
-      body: _isLoading
-          ? const Center(child: M3ELoadingIndicator())
-          : _isListMode
-          ? _buildRankList(context, cs)
-          : _buildRankGrid(context, cs),
+      body: Column(
+        children: [
+          // 换源模式：排行榜由落雪内置平台提供，非换源模式不显示。
+          // 切换平台后由 Provider 自行重拉榜单，页面通过 Selector 自动刷新。
+          const LxPlatformBar(),
+          Expanded(
+            child: _isLoading
+                ? const Center(child: M3ELoadingIndicator())
+                : _isListMode
+                ? _buildRankList(context, cs)
+                : _buildRankGrid(context, cs),
+          ),
+        ],
+      ),
     );
   }
 

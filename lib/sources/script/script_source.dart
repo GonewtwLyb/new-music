@@ -30,7 +30,36 @@ class ScriptSource implements MusicSource {
   JsEngine? _engine;
   String? _code;
   Set<Cap> _runtimeCaps = {};
+  bool _lxMode = false;
+  Map<String, dynamic> _lxSources = const {};
   SourceHealth _last = SourceHealth.unknown();
+  Future<void>? _readyFuture;
+
+  /// 是否为落雪（LX）自定义音源。
+  bool get isLx => _lxMode;
+
+  /// 引擎是否已加载并完成能力探测。
+  ///
+  /// 探测前 [capabilities] 只能看到 manifest 声明，无法区分落雪源，
+  /// 目录请求不能据此路由到脚本。
+  bool get isReady => _engine != null;
+
+  /// 脚本是否提供酷狗平台（kg）的取链能力。
+  bool get supportsKugouSongs => !_lxMode || _lxSources.containsKey('kg');
+
+  /// 落雪音源声明的平台名（用于展示）。
+  List<String> get lxSourceNames {
+    final names = <String>[];
+    _lxSources.forEach((key, value) {
+      if (value is Map) {
+        final name = (value['name'] ?? key).toString();
+        names.add(name.isEmpty ? key : name);
+      } else {
+        names.add(key);
+      }
+    });
+    return names;
+  }
 
   @override
   String get id => manifest.id;
@@ -46,7 +75,19 @@ class ScriptSource implements MusicSource {
       _runtimeCaps.isNotEmpty ? _runtimeCaps : manifest.capabilities;
 
   @override
-  AudioQuality get maxSupportedQuality => manifest.maxQuality;
+  AudioQuality get maxSupportedQuality {
+    if (_lxMode) {
+      var best = AudioQuality.standard;
+      for (final key in _lxSources.keys) {
+        for (final code in _lxSourceQualitys(key)) {
+          final quality = audioQualityFromScript(code);
+          if (quality != null && quality.rank > best.rank) best = quality;
+        }
+      }
+      return best;
+    }
+    return manifest.maxQuality;
+  }
 
   @override
   Stream<SourceHealth> get health => _health.stream;
@@ -72,8 +113,17 @@ class ScriptSource implements MusicSource {
 
     try {
       await engine.start();
-      await engine.eval(code, sourceUrl: '${manifest.id}.js');
-      final probe = await engine.probe();
+      await engine.eval(code, name: '${manifest.id}.js');
+      var probe = await engine.probe();
+      // 落雪脚本可能在异步初始化之后才 send(inited)。历史脚本首轮探测就能
+      // 看到函数，直接跳过等待；两者都没有时最多给脚本 1 秒完成初始化。
+      if (!_probeHasLxSources(probe) && !_probeHasFunctions(probe)) {
+        for (var i = 0; i < 10; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          probe = await engine.probe();
+          if (_probeHasLxSources(probe) || _probeHasFunctions(probe)) break;
+        }
+      }
       _applyProbe(probe);
       _engine = engine;
       _emit(SourceHealth.healthy('脚本已加载'));
@@ -84,7 +134,41 @@ class ScriptSource implements MusicSource {
     }
   }
 
+  /// 确保引擎已启动并完成探测（并发去重，失败可重试）。
+  ///
+  /// 上层路由（是否落雪源、是否支持酷狗取链）依赖探测结果，所以必须在
+  /// 「判断能力/取链/歌词/封面」之前调用，否则首次调用会误走历史脚本分支。
+  Future<void> ensureReady() {
+    if (_engine != null) return Future<void>.value();
+    final pending = _readyFuture;
+    if (pending != null) return pending;
+    final future = _ensureEngine().whenComplete(() {
+      if (_engine == null) _readyFuture = null;
+    });
+    _readyFuture = future;
+    return future;
+  }
+
+  bool _probeHasLxSources(Map<String, dynamic> probe) {
+    final lx = probe['lx'];
+    return lx is Map && lx['sources'] is Map && (lx['sources'] as Map).isNotEmpty;
+  }
+
+  bool _probeHasFunctions(Map<String, dynamic> probe) =>
+      (probe['functions'] as List? ?? const []).isNotEmpty;
+
   void _applyProbe(Map<String, dynamic> probe) {
+    final lx = probe['lx'];
+    if (lx is Map && lx['sources'] is Map) {
+      final sources = Map<String, dynamic>.from(lx['sources'] as Map);
+      if (sources.isNotEmpty) {
+        _lxMode = true;
+        _lxSources = sources;
+        _runtimeCaps = _capsFromLxSources(sources);
+        return;
+      }
+    }
+
     final functions = (probe['functions'] as List? ?? const [])
         .map((e) => e.toString())
         .toSet();
@@ -116,13 +200,28 @@ class ScriptSource implements MusicSource {
     if (caps.isNotEmpty) _runtimeCaps = caps;
   }
 
+  /// 落雪源只提供取链/歌词/封面三类能力，不含目录能力。
+  Set<Cap> _capsFromLxSources(Map<String, dynamic> sources) {
+    final caps = <Cap>{};
+    for (final value in sources.values) {
+      if (value is! Map) continue;
+      final actions = (value['actions'] as List? ?? const [])
+          .map((e) => e.toString())
+          .toSet();
+      if (actions.contains('musicUrl')) caps.add(Cap.songUrl);
+      if (actions.contains('lyric')) caps.add(Cap.lyric);
+      if (actions.contains('pic')) caps.add(Cap.cover);
+    }
+    return caps;
+  }
+
   void _emit(SourceHealth health) {
     _last = health;
     if (!_health.isClosed) _health.add(health);
   }
 
   Future<dynamic> _invoke(String name, List<Object?> args) async {
-    await _ensureEngine();
+    await ensureReady();
     try {
       final result = await _engine!.invoke(name, args);
       _emit(SourceHealth.healthy('${manifest.name} 正常'));
@@ -168,6 +267,8 @@ class ScriptSource implements MusicSource {
 
   @override
   Future<ResolvedUrl?> getSongUrl(Song song, AudioQuality want) async {
+    await ensureReady();
+    if (_lxMode) return _lxGetSongUrl(song, want);
     final info = SongIdentity.fromSong(song).toScriptInfo(_scriptSource);
     final raw = await _invokeAny(
       const ['getMusicUrl', 'musicUrl'],
@@ -196,6 +297,13 @@ class ScriptSource implements MusicSource {
 
   @override
   Future<String?> getLyric(Song song) async {
+    await ensureReady();
+    if (_lxMode) {
+      final key = _lxSourceKey(song);
+      if (key == null || !_lxSources.containsKey(key)) return null;
+      final raw = await _lxInvoke('lyric', key, song);
+      return _lxText(raw, const ['lyric', 'lrc', 'content', 'lxlyric']);
+    }
     final info = SongIdentity.fromSong(song).toScriptInfo(_scriptSource);
     final raw = await _invokeAny(
       const ['getMusicLyric', 'lyric'],
@@ -213,6 +321,13 @@ class ScriptSource implements MusicSource {
 
   @override
   Future<String?> getCover(Song song) async {
+    await ensureReady();
+    if (_lxMode) {
+      final key = _lxSourceKey(song);
+      if (key == null || !_lxSources.containsKey(key)) return null;
+      final raw = await _lxInvoke('pic', key, song);
+      return _lxText(raw, const ['url', 'pic', 'cover', 'img']);
+    }
     final info = SongIdentity.fromSong(song).toScriptInfo(_scriptSource);
     final raw = await _invokeAny(
       const ['getCover', 'pic'],
@@ -310,6 +425,185 @@ class ScriptSource implements MusicSource {
         .map((item) => _songFromMap(Map<String, dynamic>.from(item)))
         .whereType<Song>()
         .toList();
+  }
+
+  // ==================== 落雪（LX）音源 ====================
+
+  static const Map<String, String> _lxQualityCodes = {
+    '128': '128k',
+    '320': '320k',
+    'flac': 'flac',
+    'flac24bit': 'flac24bit',
+  };
+
+  /// 落雪平台代号：kg/kw/tx/wy/mg/local。
+  String? _lxSourceKey(Song song) {
+    final platform = song.effectivePlatform;
+    switch (platform) {
+      case 'kugou':
+        return 'kg';
+      case 'kuwo':
+        return 'kw';
+      case 'qq':
+      case 'tencent':
+        return 'tx';
+      case 'netease':
+        return 'wy';
+      case 'migu':
+        return 'mg';
+    }
+    if (platform == manifest.id) return 'local';
+    return platform.isEmpty ? null : platform;
+  }
+
+  Future<ResolvedUrl?> _lxGetSongUrl(Song song, AudioQuality want) async {
+    final key = _lxSourceKey(song);
+    if (key == null || !_lxSources.containsKey(key)) return null;
+    final quality = _lxQuality(want, key);
+    final raw = await _lxInvoke('musicUrl', key, song, quality: quality);
+    if (raw == null) return null;
+    if (raw is String) {
+      final url = raw.trim();
+      return url.isEmpty ? null : ResolvedUrl.fromCode(url: url, code: quality);
+    }
+    if (raw is Map) {
+      final map = Map<String, dynamic>.from(raw);
+      final url = _str(map['url'] ?? map['data'] ?? map['play_url']);
+      if (url.isEmpty) return null;
+      final code = _str(map['quality'] ?? map['type']);
+      return ResolvedUrl.fromCode(
+        url: url,
+        code: code.isEmpty ? quality : code,
+        isTrial: map['isTrial'] == true,
+        headers: _stringMap(map['headers']),
+      );
+    }
+    return null;
+  }
+
+  Future<dynamic> _lxInvoke(
+    String action,
+    String sourceKey,
+    Song song, {
+    String? quality,
+  }) async {
+    await ensureReady();
+    final info = SongIdentity.fromSong(song).toScriptInfo(manifest.id);
+    info['source'] = sourceKey;
+    // 落雪各平台源常按专辑/文件 id 取封面与歌词，有则一并带上。
+    if (song.albumId != null) info['albumId'] = song.albumId;
+    if (song.albumAudioId != null) info['albumAudioId'] = song.albumAudioId;
+    if (song.fileId != null) info['fileId'] = song.fileId;
+    if (song.artistId != null) info['artistId'] = song.artistId;
+    // QQ 源的取封面/歌词地址使用 albumMid，内置目录把它存在 albumId 里。
+    if (sourceKey == 'tx' && song.albumId != null) {
+      info['albumMid'] = song.albumId;
+    }
+    // 咪咕源按 copyrightId 定位歌曲，内置目录的原始 id 就是它。
+    if (sourceKey == 'mg') {
+      info['copyrightId'] = info['hash'];
+      info['songId'] = info['hash'];
+    }
+    try {
+      final result = await _engine!.lxInvoke(
+        action: action,
+        source: sourceKey,
+        musicInfo: info,
+        quality: quality,
+      );
+      _emit(SourceHealth.healthy('${manifest.name} 正常'));
+      return result;
+    } on TimeoutException {
+      _emit(SourceHealth.degraded('${manifest.name} 调用超时'));
+      rethrow;
+    } catch (e) {
+      _emit(SourceHealth.down(e.toString()));
+      if (e is SourceException) rethrow;
+      throw SourceException(e.toString());
+    }
+  }
+
+  String _lxQuality(AudioQuality want, String key) {
+    final requested = _lxQualityCodes[want.scriptQuality] ?? '128k';
+    final available = _lxSourceQualitys(key);
+    if (available.isEmpty || available.contains(requested)) return requested;
+    const order = ['128k', '320k', 'flac', 'flac24bit'];
+    final index = order.indexOf(requested);
+    for (var i = index < 0 ? order.length - 1 : index; i >= 0; i--) {
+      if (available.contains(order[i])) return order[i];
+    }
+    return available.first;
+  }
+
+  List<String> _lxSourceQualitys(String key) {
+    final entry = _lxSources[key];
+    if (entry is! Map) return const [];
+    final qualitys = entry['qualitys'];
+    if (qualitys is List) return qualitys.map((e) => e.toString()).toList();
+    return const [];
+  }
+
+  String? _lxText(dynamic raw, List<String> keys) {
+    if (raw is String) return raw.isEmpty ? null : raw;
+    if (raw is Map) {
+      for (final key in keys) {
+        final value = raw[key];
+        if (value is String && value.isNotEmpty) return value;
+      }
+    }
+    return null;
+  }
+
+  /// 音源自检：落雪源只校验加载与声明能力，历史脚本仍走搜索测试。
+  Future<ScriptTestResult> selfTest({String keyword = '周杰伦'}) async {
+    final clock = Stopwatch()..start();
+    try {
+      await ensureReady();
+      if (_lxMode) {
+        final names = lxSourceNames;
+        final label = names.isEmpty ? '未知平台' : names.join('、');
+        return ScriptTestResult(
+          ok: true,
+          message: '落雪音源加载成功（$label），能力：${_capLabel()}',
+          elapsed: clock.elapsed,
+          sampleCount: _lxSources.length,
+        );
+      }
+      final songs = await search(keyword);
+      return ScriptTestResult(
+        ok: true,
+        message: songs.isEmpty
+            ? '脚本已加载，搜索「$keyword」无结果'
+            : '脚本正常，搜索「$keyword」返回 ${songs.length} 首',
+        elapsed: clock.elapsed,
+        sampleCount: songs.length,
+      );
+    } catch (e) {
+      return ScriptTestResult(
+        ok: false,
+        message: e.toString(),
+        elapsed: clock.elapsed,
+      );
+    }
+  }
+
+  String _capLabel() {
+    const labels = <Cap, String>{
+      Cap.search: '搜索',
+      Cap.songUrl: '播放链接',
+      Cap.lyric: '歌词',
+      Cap.cover: '封面',
+      Cap.rankList: '排行榜',
+      Cap.featured: '精选歌单',
+      Cap.dailyPublic: '每日推荐',
+      Cap.playlistDetail: '歌单详情',
+    };
+    final caps = capabilities;
+    final names = labels.entries
+        .where((entry) => caps.contains(entry.key))
+        .map((entry) => entry.value)
+        .toList();
+    return names.isEmpty ? '无' : names.join('、');
   }
 
   Song? _songFromMap(Map<String, dynamic> map) {
@@ -429,6 +723,7 @@ class ScriptSource implements MusicSource {
   Future<void> dispose() async {
     await _engine?.dispose();
     _engine = null;
+    _readyFuture = null;
     if (!_health.isClosed) {
       await _health.close();
     }

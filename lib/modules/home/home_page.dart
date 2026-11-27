@@ -5,16 +5,17 @@ import 'package:m3e_core/m3e_core.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
 
 import '../../core/layout/responsive_layout.dart';
+import '../../core/source/source_manager.dart';
 import '../../core/remote/tv_card_focus.dart';
 import '../../core/remote/tv_scroll_region.dart';
 import '../../core/theme/app_dimens.dart';
-import '../../data/models/album.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/song.dart';
 import '../../providers/kugou_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
 import '../../widgets/album_card.dart';
+import '../../widgets/lx_platform_bar.dart';
 import '../../widgets/song_list_item.dart';
 import '../login/login_page.dart';
 import '../player/secondary_mini_player.dart';
@@ -29,16 +30,32 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   bool _isLoading = true;
   String? _error;
-  List<KugouPlaylistBrief> _playlists = [];
-  List<Album> _rankAlbums = [];
   List<Song> _dailyRecommendations = [];
+
+  bool? _lastScriptMode;
 
   @override
   void initState() {
     super.initState();
+    _lastScriptMode = SourceManager.instance.isScriptMode;
+    SourceManager.instance.addListener(_onSourceModeChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadData();
     });
+  }
+
+  /// 播放模式切换后，首页的推荐歌单/排行榜来源随之改变，需要重新拉取。
+  void _onSourceModeChanged() {
+    final isScript = SourceManager.instance.isScriptMode;
+    if (isScript == _lastScriptMode) return;
+    _lastScriptMode = isScript;
+    if (mounted) _loadData();
+  }
+
+  @override
+  void dispose() {
+    SourceManager.instance.removeListener(_onSourceModeChanged);
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -57,8 +74,6 @@ class _HomePageState extends State<HomePage> {
 
       if (mounted) {
         setState(() {
-          _playlists = kugouProvider.playlistList;
-          _rankAlbums = kugouProvider.rankListAsAlbums;
           _dailyRecommendations = kugouProvider.recommendSongsAsSongs;
           _isLoading = false;
         });
@@ -156,6 +171,10 @@ class _HomePageState extends State<HomePage> {
                 child: _buildErrorState(_error!, _loadData),
               )
             else ...[
+              // 换源模式：歌单/排行榜来源可在落雪内置平台间切换。
+              // 切换后 Provider 会重拉数据，本页两段区块直接监听 Provider。
+              if (context.watch<SourceManager>().isScriptMode)
+                const SliverToBoxAdapter(child: LxPlatformBar()),
               SliverToBoxAdapter(
                 child: _SectionTitle(title: '热门歌单'),
               ),
@@ -267,7 +286,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildPlaylistSection() {
-    if (_playlists.isEmpty) {
+    // 直接读 Provider：换源模式切换平台后，推荐歌单会立即换成对应平台的数据。
+    final playlists = context.watch<KugouProvider>().playlistList;
+    if (playlists.isEmpty) {
       return _buildEmptySection('暂无数据');
     }
     return SizedBox(
@@ -277,9 +298,9 @@ class _HomePageState extends State<HomePage> {
         child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-        itemCount: _playlists.length,
+        itemCount: playlists.length,
         itemBuilder: (context, index) {
-          final pl = _playlists[index];
+          final pl = playlists[index];
           return _PlaylistHorizontalCard(
             name: pl.name,
             artworkUri: pl.coverUrl,
@@ -300,7 +321,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildRankSection() {
-    if (_rankAlbums.isEmpty) {
+    final rankAlbums = context.watch<KugouProvider>().rankListAsAlbums;
+    if (rankAlbums.isEmpty) {
       return _buildEmptySection('暂无数据');
     }
     return SizedBox(
@@ -310,9 +332,9 @@ class _HomePageState extends State<HomePage> {
         child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-        itemCount: _rankAlbums.length,
+        itemCount: rankAlbums.length,
         itemBuilder: (context, index) {
-          final album = _rankAlbums[index];
+          final album = rankAlbums[index];
           return Padding(
             padding: const EdgeInsets.only(right: AppSpacing.md),
             child: SizedBox(

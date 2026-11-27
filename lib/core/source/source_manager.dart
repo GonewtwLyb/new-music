@@ -62,11 +62,30 @@ class SourceManager extends ChangeNotifier {
     return kugou;
   }
 
+  /// 换源模式下的能力集合。
+  ///
+  /// 落雪（LX）自定义音源通常只声明取链/歌词/封面，没有搜索、榜单等目录能力；
+  /// 但换源模式下酷狗后端仍在运行，搜索/榜单/精选/账号/FM 等仍由酷狗提供。
+  /// 因此这里取「酷狗能力 ∪ 脚本能力」，只剔除蝰蛇母带音质（换源取链无法保证），
+  /// 否则搜索/排行榜/FM 等 tab 会被能力过滤隐藏，已固定项点击也会静默失效。
   Set<Cap> get capabilities {
     if (_mode == SourceMode.script) {
-      return _script?.capabilities ?? const <Cap>{};
+      final caps = <Cap>{...kugou.capabilities, ...?_script?.capabilities};
+      caps.remove(Cap.vipQuality);
+      return caps;
     }
     return current.capabilities;
+  }
+
+  /// 脚本是否能直接提供某目录能力。
+  ///
+  /// 落雪（LX）自定义源只负责取链/歌词/封面，不提供搜索、榜单、歌单等目录能力，
+  /// 这类源的目录请求必须由内置音源（酷狗）提供，行为和酷狗模式保持一致。
+  bool scriptServes(Cap cap) {
+    if (_mode != SourceMode.script) return false;
+    final script = _script;
+    if (script == null || !script.isReady || script.isLx) return false;
+    return script.capabilities.contains(cap);
   }
 
   AudioQuality get maxSupportedQuality => current.maxSupportedQuality;
@@ -86,6 +105,10 @@ class SourceManager extends ChangeNotifier {
       _bindHealth();
       _initialized = true;
       notifyListeners();
+      final script = _script;
+      if (_mode == SourceMode.script && script != null) {
+        unawaited(_warmUp(script));
+      }
     } catch (e) {
       _initFuture = null;
       debugPrint('[SourceManager] 初始化失败: $e');
@@ -100,6 +123,21 @@ class SourceManager extends ChangeNotifier {
     await _settings.setSourceMode(mode.name);
     _bindHealth();
     notifyListeners();
+    final script = _script;
+    if (mode == SourceMode.script && script != null) {
+      unawaited(_warmUp(script));
+    }
+  }
+
+  /// 提前启动脚本引擎并探测能力，避免首次播放/封面/歌词时才开始解析，
+  /// 也能让 `isLx`、`maxSupportedQuality` 等判断尽早稳定。
+  Future<void> _warmUp(ScriptSource script) async {
+    try {
+      await script.ensureReady();
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[SourceManager] 脚本引擎预启动失败: $e');
+    }
   }
 
   Future<void> setFallbackEnabled(bool value) async {
@@ -166,6 +204,7 @@ class SourceManager extends ChangeNotifier {
     await _settings.setSourceMode(SourceMode.script.name);
     _bindHealth();
     notifyListeners();
+    unawaited(_warmUp(source));
     return manifest;
   }
 
@@ -228,26 +267,11 @@ class SourceManager extends ChangeNotifier {
       manifest: manifest,
       repository: _scriptRepository,
     );
-    final clock = Stopwatch()..start();
     try {
       await source.prepare();
-      final songs = await source.search(keyword).timeout(
-            const Duration(seconds: 20),
-          );
-      return ScriptTestResult(
-        ok: true,
-        message: songs.isEmpty
-            ? '连接成功，但关键词「$keyword」没有结果'
-            : '连接成功，返回 ${songs.length} 首',
-        elapsed: clock.elapsed,
-        sampleCount: songs.length,
-      );
+      return await source.selfTest(keyword: keyword);
     } catch (e) {
-      return ScriptTestResult(
-        ok: false,
-        message: e.toString(),
-        elapsed: clock.elapsed,
-      );
+      return ScriptTestResult(ok: false, message: e.toString());
     } finally {
       await source.dispose();
     }
@@ -279,6 +303,37 @@ class SourceManager extends ChangeNotifier {
   }) async {
     await ensureInitialized();
     _rememberSong(song);
+
+    // 换源模式：酷狗歌曲优先交给脚本（落雪的 kg 源）取链，
+    // 取不到再回落酷狗直链，保证切源失败也能播。
+    final script = _script;
+    var scriptHandlesKugou = false;
+    if (_mode == SourceMode.script &&
+        script != null &&
+        song.effectivePlatform == 'kugou') {
+      // 路由判断依赖脚本探测结果（是否落雪源、有没有 songUrl 能力），
+      // 必须先等引擎就绪；失败则直接走酷狗，不影响播放。
+      try {
+        await script.ensureReady();
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本引擎启动失败，直接走酷狗: $e');
+      }
+      scriptHandlesKugou = script.supportsKugouSongs &&
+          script.capabilities.contains(Cap.songUrl);
+    }
+    if (scriptHandlesKugou && script != null) {
+      try {
+        final resolved = await script.getSongUrl(
+          song,
+          clampQuality(want, script.maxSupportedQuality),
+        );
+        if (resolved != null && resolved.url.isNotEmpty) {
+          return resolved;
+        }
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本为酷狗歌曲取链失败，回落酷狗: $e');
+      }
+    }
 
     final source = _sourceFor(song);
     final clamped = clampQuality(want, source.maxSupportedQuality);
@@ -320,8 +375,22 @@ class SourceManager extends ChangeNotifier {
 
   Future<List<Song>> search(String keyword, {int page = 1}) async {
     await ensureInitialized();
-    if (_mode == SourceMode.script && _script == null) return const [];
-    final songs = await current.search(keyword, page: page);
+    final script = _script;
+    if (scriptServes(Cap.search)) {
+      try {
+        final songs = await script!.search(keyword, page: page);
+        if (songs.isNotEmpty) {
+          for (final song in songs) {
+            _rememberSong(song);
+          }
+          return songs;
+        }
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本搜索失败，回落酷狗: $e');
+      }
+    }
+    // 换源模式的落雪源只有取链能力，目录请求统一由酷狗后端提供。
+    final songs = await kugou.search(keyword, page: page);
     for (final song in songs) {
       _rememberSong(song);
     }
@@ -337,11 +406,49 @@ class SourceManager extends ChangeNotifier {
 
   Future<String?> getCover(Song song) async {
     await ensureInitialized();
+    final script = _script;
+    if (_mode == SourceMode.script &&
+        script != null &&
+        song.effectivePlatform == 'kugou') {
+      try {
+        await script.ensureReady();
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本引擎启动失败，封面走酷狗: $e');
+      }
+      if (script.supportsKugouSongs &&
+          script.capabilities.contains(Cap.cover)) {
+        try {
+          final cover = await script.getCover(song);
+          if (cover != null && cover.isNotEmpty) return cover;
+        } catch (e) {
+          debugPrint('[SourceManager] 脚本封面失败，回落酷狗: $e');
+        }
+      }
+    }
     return _sourceFor(song).getCover(song);
   }
 
   Future<String?> getLyric(Song song) async {
     await ensureInitialized();
+    final script = _script;
+    if (_mode == SourceMode.script &&
+        script != null &&
+        song.effectivePlatform == 'kugou') {
+      try {
+        await script.ensureReady();
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本引擎启动失败，歌词走酷狗: $e');
+      }
+      if (script.supportsKugouSongs &&
+          script.capabilities.contains(Cap.lyric)) {
+        try {
+          final lyric = await script.getLyric(song);
+          if (lyric != null && lyric.isNotEmpty) return lyric;
+        } catch (e) {
+          debugPrint('[SourceManager] 脚本歌词失败，回落酷狗: $e');
+        }
+      }
+    }
     return _sourceFor(song).getLyric(song);
   }
 
@@ -350,7 +457,18 @@ class SourceManager extends ChangeNotifier {
     final identity = SongIdentity.tryParse(songId);
     if (identity == null) return null;
     final script = _script;
-    if (script == null || script.id != identity.platform) return null;
+    if (script == null) return null;
+    if (script.id != identity.platform) {
+      // 换源模式下目录由内置平台（kw/tx/wy/mg）提供，歌曲 id 的平台就是
+      // 'kuwo'/'qq' 等，与脚本 id 不同；这类歌曲仍交给同一个 LX 脚本取词。
+      try {
+        await script.ensureReady();
+      } catch (_) {
+        return null;
+      }
+      const lxPlatforms = {'kuwo', 'kugou', 'qq', 'netease', 'migu'};
+      if (!script.isLx || !lxPlatforms.contains(identity.platform)) return null;
+    }
     final song = _songCache[songId] ??
         Song(
           id: songId,
@@ -373,20 +491,51 @@ class SourceManager extends ChangeNotifier {
 
   Future<List<Rank>?> getRankList() async {
     await ensureInitialized();
-    if (_mode == SourceMode.script && _script == null) return null;
-    return current.getRankList();
+    final script = _script;
+    if (scriptServes(Cap.rankList)) {
+      try {
+        final ranks = await script!.getRankList();
+        if (ranks != null && ranks.isNotEmpty) return ranks;
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本榜单失败，回落酷狗: $e');
+      }
+    }
+    return kugou.getRankList();
   }
 
   Future<List<PlaylistCard>?> getFeaturedPlaylists({int page = 1}) async {
     await ensureInitialized();
-    if (_mode == SourceMode.script && _script == null) return null;
-    return current.getFeaturedPlaylists(page: page);
+    final script = _script;
+    if (scriptServes(Cap.featured)) {
+      try {
+        final cards = await script!.getFeaturedPlaylists(page: page);
+        if (cards != null && cards.isNotEmpty) return cards;
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本精选失败，回落酷狗: $e');
+      }
+    }
+    return kugou.getFeaturedPlaylists(page: page);
   }
 
   Future<List<PlaylistCard>?> getDailyRecommend() async {
     await ensureInitialized();
-    if (_mode == SourceMode.script && _script == null) return null;
-    final cards = await current.getDailyRecommend();
+    final script = _script;
+    if (scriptServes(Cap.dailyPublic)) {
+      try {
+        final cards = await script!.getDailyRecommend();
+        if (cards != null && cards.isNotEmpty) {
+          for (final card in cards) {
+            for (final song in card.songs) {
+              _rememberSong(song);
+            }
+          }
+          return cards;
+        }
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本每日推荐失败，回落酷狗: $e');
+      }
+    }
+    final cards = await kugou.getDailyRecommend();
     if (cards != null) {
       for (final card in cards) {
         for (final song in card.songs) {
@@ -399,8 +548,21 @@ class SourceManager extends ChangeNotifier {
 
   Future<List<Song>?> getPlaylist(PlaylistRef ref) async {
     await ensureInitialized();
-    if (_mode == SourceMode.script && _script == null) return null;
-    final songs = await current.getPlaylist(ref);
+    final script = _script;
+    if (scriptServes(Cap.playlistDetail)) {
+      try {
+        final songs = await script!.getPlaylist(ref);
+        if (songs != null && songs.isNotEmpty) {
+          for (final song in songs) {
+            _rememberSong(song);
+          }
+          return songs;
+        }
+      } catch (e) {
+        debugPrint('[SourceManager] 脚本歌单失败，回落酷狗: $e');
+      }
+    }
+    final songs = await kugou.getPlaylist(ref);
     if (songs != null) {
       for (final song in songs) {
         _rememberSong(song);
