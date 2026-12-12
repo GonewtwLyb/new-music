@@ -7,6 +7,8 @@ import '../data/models/song.dart';
 import '../data/repositories/favorites_repository.dart';
 import '../services/kugou_api/kugou_api_client.dart';
 import '../services/kugou_api/kugou_models.dart';
+import '../services/netease/netease_account_service.dart';
+import '../core/utils/app_toast.dart';
 import '../utils/playlist_write_payload.dart';
 
 class FavoritesProvider extends ChangeNotifier {
@@ -332,6 +334,21 @@ class FavoritesProvider extends ChangeNotifier {
     final isScriptSong = song.isScriptSong;
     final isLoggedIn = api.isLoggedIn && !isScriptSong;
 
+    // 网易云平台歌曲：收藏 / 取消收藏同步到账号的「我喜欢的音乐」。
+    // 该歌单是隐私歌单（id == uid），只能走红心接口 `likeSong`，
+    // 不能用 playlist/manipulate/tracks（对 pid=uid 会返回「歌单不存在」）。
+    final isNeteaseSong = song.isOnline && song.effectivePlatform == 'netease';
+    final netease = NeteaseAccountService.instance;
+    // 部分来源（如搜索结果）不带 sourceId，此时从脚本 id
+    // `script::netease::<base64>` 反解出平台原生 id 兜底。
+    final neteaseRawId = (song.sourceId?.trim().isNotEmpty ?? false)
+        ? song.sourceId!.trim()
+        : (SongIdentity.tryParse(song.id)?.rawId ?? '');
+    final neteaseTrackId = int.tryParse(neteaseRawId);
+    final canSyncNetease = isNeteaseSong &&
+        netease.isLoggedIn &&
+        neteaseTrackId != null;
+
     // 动态获取"我喜欢"歌单的 listId（仅酷狗歌曲需要）
     final playlist = isLoggedIn ? await _getMyFavoritePlaylist() : null;
     final listid = playlist?.listId ?? '2';
@@ -353,6 +370,14 @@ class FavoritesProvider extends ChangeNotifier {
           return;
         }
       }
+      if (canSyncNetease) {
+        try {
+          await netease.likeSong(neteaseTrackId, false);
+        } catch (e) {
+          showToast(e is NeteaseAuthException ? e.message : '取消收藏失败：$e');
+          return;
+        }
+      }
       _favoriteIds.remove(song.id);
       _favorites.removeWhere((s) => s.id == song.id);
       await _repository.removeFavorite(song.id);
@@ -360,6 +385,14 @@ class FavoritesProvider extends ChangeNotifier {
       invalidateCloudFavoriteSongs();
       _dropFromCloudSnapshot(song.id);
     } else {
+      if (canSyncNetease) {
+        try {
+          await netease.likeSong(neteaseTrackId, true);
+        } catch (e) {
+          showToast(e is NeteaseAuthException ? e.message : '收藏失败：$e');
+          return;
+        }
+      }
       _favoriteIds.add(song.id);
       _favorites.insert(0, song);
       await _repository.addFavorite(song);

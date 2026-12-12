@@ -24,7 +24,8 @@ class PlaybackStatusFeedback extends StatelessWidget {
                 p.isResolvingUrl ||
                 p.isPlaybackNotReady,
             awaitingProgress: p.isAwaitingPlaybackProgress,
-            error: p.resolveErrorForDisplay,
+            // 卡死提示绕过换源静默：即使换源模式，静默卡住也要给用户明确提示（可重试）。
+            error: p.resolveErrorForDisplay ?? p.playbackStallMessage,
           ),
         );
     final feedback = PlaybackStatusFeedbackState.resolve(

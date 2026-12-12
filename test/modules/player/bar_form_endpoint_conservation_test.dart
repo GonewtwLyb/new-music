@@ -9,14 +9,16 @@ import 'package:md3music/modules/player/player_bar_progress_painter.dart';
 /// 底栏形态交叉过渡的**端点守恒**与**包边锚点**纯函数回归。
 ///
 /// 两条独立缺陷（2026-10-12 会诊 W2/W3）：
-/// - 端点守恒：常驻条端高度必须取**实测** `residentRect.height`（含底部净空），
-///   不能硬编码 50 —— 否则有无净空（横屏侧栏 / 二级页 / 无底栏）时端点矮 ~20dp，
-///   交棒瞬间条底错位。
+/// - 端点守恒：常驻条端高度必须取**实测** `residentRect.height`（现登记的是浮动
+///   胶囊**本体**矩形），不能硬编码常量 —— 否则不同形态（横屏侧栏 / 二级页 /
+///   无底栏）下端点会矮/高出一截，交棒瞬间条底错位。
 /// - 包边锚点：中心线由**进度盒中线**连续移到**条盒中心**，中段包边才不会被
 ///   封面盖住（旧写法恒取进度盒中线，t=0.5 时 y≈21.8 落到偏上处）。
 void main() {
   const Size screen = Size(400, 869);
-  // 常驻条含净空的真实矩形：内容 50 + 净空 20 = 70 高（横屏侧栏 / 二级页形态）。
+  // 常驻端登记的是**胶囊本体**矩形（不含两侧悬浮留白与距底栏留白）。这里故意取
+  // 一个非 `kMorphResidentBarHeight`（56）的实测高度 70，用下方断言钉住「端点高度
+  // 取实测值、不是硬编码常量」这条守恒判据。
   const Rect resident = Rect.fromLTWH(0, 779, 400, 70);
   final Rect capsule = resolveCapsuleBodyRect(
     screenSize: screen,
@@ -35,10 +37,11 @@ void main() {
       expect(layout.barLeft, resident.left);
       expect(layout.barTop, resident.top);
       expect(layout.barWidth, resident.width);
-      // 关键：高度取实测（含净空），不是硬编码 50。
+      // 关键：高度取实测矩形，不是硬编码常量。
       expect(layout.barHeight, resident.height);
       expect(layout.barHeight, isNot(kMorphResidentBarHeight));
-      expect(layout.barRadius, 0);
+      // 常驻端是 stadium 圆角胶囊（半径 = 半高 28），不再是直角通栏条。
+      expect(layout.barRadius, kMorphResidentBarRadius);
     });
 
     test('p=1 逐值等于胶囊端点几何', () {

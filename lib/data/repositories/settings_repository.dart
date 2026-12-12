@@ -2094,6 +2094,20 @@ class SettingsRepository {
     await prefs.setBool(_keyShowSourceBadge, value);
   }
 
+  /// 播放队列预取首数：起播后一次性为后面 N 首在线歌曲预取播放链接。
+  /// 0 表示关闭预取；换源模式取链有速率限制，可调小以减少并发取链。
+  static const String _keyPrefetchCount = 'settings_prefetch_count';
+
+  Future<int> getPrefetchCount() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getInt(_keyPrefetchCount) ?? 3).clamp(0, 10);
+  }
+
+  Future<void> setPrefetchCount(int value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_keyPrefetchCount, value.clamp(0, 10));
+  }
+
   // ===== 主页 Tab 配置 =====
   static const String _keyTabOrder = 'settings_tab_order';
   static const String _keyHiddenTabs = 'settings_hidden_tabs';

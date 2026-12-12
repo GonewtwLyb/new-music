@@ -59,6 +59,33 @@ String encodeLxPlaylistId(LxPlatform platform, String rawId) =>
   return (platform: platform, rawId: parts.sublist(2).join(':'));
 }
 
+/// 换源模式下网易云登录 Cookie（含 MUSIC_U 等）。
+///
+/// 未登录为 null。由 `NeteaseAccountService` 在登录 / 登出 / 启动恢复时写入，
+/// 供网易云目录请求（歌单详情、喜欢列表等）携带账号态；为空时保持匿名访问。
+String? lxNeteaseCookie;
+
+/// 当前登录网易云账号的 uid（未登录为 null）。
+///
+/// 「我喜欢的音乐」歌单原始 id 就等于 uid，但 v6 歌单详情对这类隐私歌单
+/// 既不返回 trackIds 也不内联 tracks；据此可在详情页加载时识别出喜欢歌单，
+/// 回退 `/api/song/like/get` 取全量喜欢歌曲。由 `NeteaseAccountService`
+/// 在登录 / 登出 / 启动恢复时写入。
+int? lxNeteaseUid;
+
+/// 当前账号「我喜欢的音乐」歌单的真实 id（注意：通常不等于 uid）。
+///
+/// 网易云特殊歌单（specialType==5）的 id 一般是独立分配的（如 4987378632），
+/// 只有服务端恰好把它设为 uid 时才相等。由 `NeteaseAccountService` 拉取歌单
+/// 列表后写入，供 `v6/playlist/detail` 精确拉取该歌单的真实 trackIds 顺序。
+String? lxNeteaseLikedPlaylistId;
+
+/// 网易云歌单播放次数缓存（playlistId → playCount）。
+///
+/// [LxCatalog.playlistSongs] 已请求 v6 详情，这里顺手把 playCount 记下来，
+/// 详情页取播放次数时直接命中，不再重复请求同一接口。
+final Map<String, int> _neteasePlayCountCache = <String, int>{};
+
 /// 落雪内置平台目录接口。
 ///
 /// 只负责「目录」：搜索、排行榜、歌单；取链/歌词/封面仍由自定义脚本完成。
@@ -79,6 +106,11 @@ abstract class LxCatalog {
 
   Future<List<Song>> playlistSongs(String playlistId,
       {int page = 1, int limit = 100});
+
+  /// 平台歌单播放次数（取不到返回 0，详情页据此决定是否展示）。
+  ///
+  /// 默认平台不提供，支持的平台（如网易云）按需覆写。
+  Future<int> playlistPlayCount(String playlistId) async => 0;
 
   /// 平台原生歌词（LRC 文本）。换源模式下脚本只负责播放链接，
   /// 歌词由平台模块直接提供；无接口或失败时返回 null。
@@ -503,28 +535,18 @@ class _NeteaseCatalog extends LxCatalog {
   @override
   LxPlatform get platform => LxPlatform.netease;
 
-  static const Map<String, String> _headers = {
-    'Referer': 'https://music.163.com/',
-    'Cookie': 'appver=2.0.2; os=pc',
-  };
-
-  Song _fromSong(Map<String, dynamic> item) {
-    final album = _map(item['album']);
-    final artists = _list(item['artists'] ?? item['ar']);
-    return _song(
-      platform,
-      rawId: _str(item['id']),
-      title: _str(item['name']),
-      artist: _joinArtists(artists),
-      album: _str(album['name'] ?? item['albumName']),
-      seconds: _int(item['duration'] ?? item['dt']) ~/ 1000,
-      coverUrl: _abs(_str(album['picUrl'] ?? '')),
-      albumId: _str(album['id']),
-      artistId: artists.isEmpty
-          ? ''
-          : _str(_map(artists.first)['id']),
-    );
+  static Map<String, String> get _headers {
+    final cookie = lxNeteaseCookie;
+    final base = (cookie == null || cookie.trim().isEmpty)
+        ? 'appver=2.0.2; os=pc'
+        : '${cookie.trim()}; appver=2.0.2; os=pc';
+    return {
+      'Referer': 'https://music.163.com/',
+      'Cookie': base,
+    };
   }
+
+  Song _fromSong(Map<String, dynamic> item) => _neteaseSongFromJson(item);
 
   @override
   Future<List<Song>> search(String keyword,
@@ -535,9 +557,12 @@ class _NeteaseCatalog extends LxCatalog {
       '?s=${Uri.encodeComponent(keyword)}&type=1&limit=$limit&offset=$offset',
       headers: _headers,
     );
-    return _list(_map(json['result'])['songs'])
+    final songs = _list(_map(json['result'])['songs'])
         .map((e) => _fromSong(_map(e)))
         .toList();
+    // /api/search/get 的 album 仅返回 picId、不含 picUrl，导致搜索结果无封面，
+    // 这里用 song/detail 批量补齐封面。
+    return _withCovers(songs);
   }
 
   @override
@@ -606,13 +631,161 @@ class _NeteaseCatalog extends LxCatalog {
   @override
   Future<List<Song>> playlistSongs(String playlistId,
       {int page = 1, int limit = 100}) async {
+    // 注意：legacy 接口 /api/playlist/detail 已废弃（匿名与登录均返回
+    // {"code":20001}，tracks 为空），会导致「我喜欢的音乐」等歌单无数据。
+    // 改用 v6 接口：其 trackIds 是完整的歌曲 id 列表（tracks 仅内联前若干首），
+    // 再按 id 批量补全歌曲详情，保证歌单 / 榜单 / 喜欢列表都能完整加载。
     final json = await _getJson(
-      'https://music.163.com/api/playlist/detail?id=$playlistId',
+      'https://music.163.com/api/v6/playlist/detail?id=$playlistId',
       headers: _headers,
     );
-    return _list(_map(json['result'])['tracks'])
-        .map((e) => _fromSong(_map(e)))
+    final playlist = _map(json['playlist'] ?? json['result']);
+    // 顺手缓存播放次数，供详情页展示（不额外请求接口）。
+    _neteasePlayCountCache[playlistId] = _int(playlist['playCount']);
+    // v6 的 trackIds 即歌单的官方展示顺序：普通歌单是用户排定的顺序，
+    // 「我喜欢的音乐」（specialType==5）则是收藏时间倒序（最新收藏在最上）。
+    // 因此直接沿用 trackIds 顺序批量补全详情即可，绝不能按 at 重排或反转，
+    // 否则会与官方顺序相反（这正是之前排序对不上的根因）。
+    final ids = <String>[];
+    for (final e in _list(playlist['trackIds'])) {
+      final id = _str(_map(e)['id']);
+      if (id.isEmpty) continue;
+      ids.add(id);
+    }
+    if (ids.isEmpty) {
+      // 个别歌单不返回 trackIds 时，回退使用内联 tracks。
+      final inline = _list(playlist['tracks'])
+          .map((e) => _fromSong(_map(e)))
+          .toList();
+      if (inline.isNotEmpty) return inline;
+      // 「我喜欢的音乐」等隐私歌单：v6 详情既不返回 trackIds 也不内联 tracks。
+      // 仅当目标就是当前登录用户（id == uid）时，回退 like/get 取全量喜欢歌曲。
+      final uid = lxNeteaseUid;
+      if (uid != null && uid.toString() == playlistId) {
+        return _likedSongsFallback(uid);
+      }
+      return const [];
+    }
+    return _songsByIds(ids);
+  }
+
+  @override
+  Future<int> playlistPlayCount(String playlistId) async {
+    final cached = _neteasePlayCountCache[playlistId];
+    if (cached != null) return cached;
+    // 未命中缓存（如歌曲来自本地缓存、本次未走 playlistSongs）时补一次详情。
+    try {
+      final json = await _getJson(
+        'https://music.163.com/api/v6/playlist/detail?id=$playlistId',
+        headers: _headers,
+      );
+      final playlist = _map(json['playlist'] ?? json['result']);
+      final count = _int(playlist['playCount']);
+      _neteasePlayCountCache[playlistId] = count;
+      return count;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// like/get 兜底：隐私喜欢歌单的 v6 详情为空时，取全量喜欢歌曲 id 再批量补全。
+  Future<List<Song>> _likedSongsFallback(int uid) async {
+    final json = await _getJson(
+      'https://music.163.com/api/song/like/get?uid=$uid',
+      headers: _headers,
+    );
+    // ids 项可能是纯 id 字符串，也可能是含 id/at 的 Map（部分版本带收藏时间）。
+    final ids = <String>[];
+    final likedAt = <String, int>{};
+    for (final e in _list(json['ids'] ?? _map(json['data'])['ids'])) {
+      final m = e is Map ? e : null;
+      final id = _str(m != null ? m['id'] : e);
+      if (id.isEmpty) continue;
+      ids.add(id);
+      final at = m != null ? _int(m['at']) : 0;
+      if (at > 0) likedAt[id] = at;
+    }
+    if (ids.isEmpty) {
+      // 少数版本直接内联 songs。
+      return _list(json['songs']).map((e) => _fromSong(_map(e))).toList();
+    }
+    // 「我喜欢的音乐」官方按收藏时间倒序展示（最新收藏在最上）。
+    // 若接口带 at 时间戳则直接按 at 降序；否则 like/get 返回的 ids 为
+    // 「最早→最晚」收藏顺序，需反转成倒序才能与官方一致。
+    final List<String> orderedIds;
+    if (likedAt.isNotEmpty) {
+      final sorted = List<String>.from(ids);
+      sorted.sort((a, b) => (likedAt[b] ?? 0).compareTo(likedAt[a] ?? 0));
+      orderedIds = sorted;
+    } else {
+      orderedIds = ids.reversed.toList();
+    }
+    return _songsByIds(orderedIds);
+  }
+
+  /// 按歌曲 id 批量拉取网易云歌曲详情（/api/song/detail，单次上限约 500 首）。
+  /// v6 歌单接口只内联少量 tracks，需要用它把完整的 trackIds 补全为歌曲。
+  Future<List<Song>> _songsByIds(List<String> ids) async {
+    // /api/song/detail 单次请求超过约 200 首会被截断（实测 229 首只回 201 首），
+    // 导致「我喜欢的音乐」等大歌单丢歌且数量对不上。这里必须小批量请求。
+    const batchSize = 100;
+    final raw = <Song>[];
+    for (var i = 0; i < ids.length; i += batchSize) {
+      final end = (i + batchSize) < ids.length ? i + batchSize : ids.length;
+      final slice = ids.sublist(i, end);
+      final json = await _getJson(
+        'https://music.163.com/api/song/detail'
+        '?ids=${Uri.encodeComponent('[${slice.join(',')}]')}',
+        headers: _headers,
+      );
+      raw.addAll(_list(json['songs']).map((e) => _fromSong(_map(e))));
+    }
+    // /api/song/detail 不保证返回顺序与入参 ids 一致，会导致歌单/「我喜欢的音乐」
+    // 的歌曲顺序与网易云官方对不上。这里按请求 ids 顺序还原；缺失（下架/删除）
+    // 的歌曲直接跳过，保证其余歌曲顺序仍与官方一致且不丢歌。
+    if (raw.length <= 1) return raw;
+    final byId = <String, Song>{};
+    for (final song in raw) {
+      final key = song.sourceId ?? '';
+      if (key.isEmpty) continue;
+      byId[key] = song;
+    }
+    final ordered = <Song>[];
+    for (final id in ids) {
+      final song = byId[id];
+      if (song != null) ordered.add(song);
+    }
+    // 若入参 id 与返回歌曲 id 形态不一致（无法匹配），退回接口原序。
+    return ordered.isEmpty ? raw : ordered;
+  }
+
+  /// 补齐歌曲封面：部分 legacy 接口（搜索、每日推荐）返回的歌曲对象不带
+  /// album.picUrl，用 song/detail 批量回填，避免列表 / 播放页无封面。
+  Future<List<Song>> _withCovers(List<Song> songs) async {
+    final needsCover = songs.any((s) =>
+        (s.artworkUri == null || s.artworkUri!.isEmpty) &&
+        (s.sourceId != null && s.sourceId!.isNotEmpty));
+    if (!needsCover) return songs;
+    final ids = songs
+        .map((s) => s.sourceId ?? '')
+        .where((e) => e.isNotEmpty)
+        .toSet()
         .toList();
+    if (ids.isEmpty) return songs;
+    try {
+      final full = await _songsByIds(ids);
+      final covers = <String, String?>{
+        for (final s in full) s.sourceId ?? '': s.artworkUri,
+      };
+      return songs.map((s) {
+        final hasCover = s.artworkUri != null && s.artworkUri!.isNotEmpty;
+        if (hasCover) return s;
+        final cover = covers[s.sourceId];
+        return cover == null ? s : s.copyWith(artworkUri: cover);
+      }).toList();
+    } catch (_) {
+      return songs;
+    }
   }
 
   @override
@@ -624,6 +797,65 @@ class _NeteaseCatalog extends LxCatalog {
     final text = _str(_map(json['lrc'])['lyric']);
     return text.trim().isEmpty ? null : text;
   }
+}
+
+/// 网易云封面统一走 HTTPS，并附加 `?param=WxH` 请求 CDN 返回合适尺寸。
+///
+/// CDN 上的原图可达 1500×1500、约 3.9MB/张，直接拉原图会让列表/播放页封面
+/// 长时间空白；`?param=500y500` 约 0.5MB，肉眼几乎无差别，显著加快首显。
+String? _neteaseCover(String? url, {int size = 500}) {
+  final abs = _abs(url);
+  if (abs == null) return null;
+  var u = abs.startsWith('http://')
+      ? 'https://${abs.substring('http://'.length)}'
+      : abs;
+  // 已带尺寸参数则保持原样，避免重复 param。
+  if (u.contains('param=')) return u;
+  final sep = u.contains('?') ? '&' : '?';
+  return '$u${sep}param=${size}y$size';
+}
+
+/// 解析网易云歌曲 JSON，兼容 legacy `artists/album/duration` 与
+/// weapi `ar/al/dt` 两种字段形态，供目录与账号服务复用。
+Song _neteaseSongFromJson(Map<String, dynamic> item) {
+  final album = _map(item['album'] ?? item['al']);
+  final artists = _list(item['artists'] ?? item['ar']);
+  return _song(
+    LxPlatform.netease,
+    rawId: _str(item['id']),
+    title: _str(item['name']),
+    artist: _joinArtists(artists),
+    album: _str(album['name'] ?? item['albumName']),
+    seconds: _int(item['duration'] ?? item['dt']) ~/ 1000,
+    coverUrl: _neteaseCover(_str(album['picUrl'] ?? album['blurPicUrl'] ?? '')),
+    albumId: _str(album['id']),
+    artistId: artists.isEmpty ? '' : _str(_map(artists.first)['id']),
+  );
+}
+
+/// 供账号服务（每日推荐、喜欢列表等）批量解析网易云歌曲。
+List<Song> parseNeteaseSongs(dynamic rawList) =>
+    _list(rawList).map((e) => _neteaseSongFromJson(_map(e))).toList();
+
+/// 补齐网易云歌曲封面（供搜索、每日推荐等 legacy 接口不返回封面的场景复用）。
+Future<List<Song>> enrichNeteaseCovers(List<Song> songs) =>
+    const _NeteaseCatalog()._withCovers(songs);
+
+/// 拉取「我喜欢的音乐」全量歌曲（其歌单 id 等于用户 uid）。
+///
+/// 优先走 v6 歌单详情（trackIds + 批量详情）；若拿不到任何歌曲
+/// （如隐私歌单不返回 trackIds），回退 `/api/song/like/get` 取全部
+/// 喜欢歌曲 id 后再批量补全详情。
+Future<List<Song>> fetchNeteaseLikedSongs(int uid) async {
+  const catalog = _NeteaseCatalog();
+  // 优先使用「我喜欢的音乐」真实歌单 id（specialType==5，通常不等于 uid），
+  // 这样 v6 详情才能返回完整 trackIds 及其官方顺序（最新收藏在最上）。
+  // 尚未获知真实 id 时再退回 uid。
+  final likedId = lxNeteaseLikedPlaylistId?.trim() ?? '';
+  final pid = likedId.isNotEmpty ? likedId : '$uid';
+  final songs = await catalog.playlistSongs(pid);
+  if (songs.isNotEmpty) return songs;
+  return catalog._likedSongsFallback(uid);
 }
 
 // ==================== 咪咕音乐 ====================

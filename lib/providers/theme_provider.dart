@@ -29,6 +29,8 @@ class ThemeProvider extends ChangeNotifier {
   static const String _legacyUiScaleKey = 'ui_scale';
   // 底部导航栏文字显示行为：始终显示 / 仅当前页 / 始终不显示
   static const String _navLabelBehaviorKey = 'nav_label_behavior';
+  // 底部导航栏「只显示文字（隐藏图标）」开关
+  static const String _navTextOnlyKey = 'nav_text_only';
   static const String _fontSourceKey = 'font_source';
   static const String _customFontPathKey = 'custom_font_path';
   static const String _customTextColorKey = 'custom_text_color';
@@ -71,6 +73,8 @@ class ThemeProvider extends ChangeNotifier {
   // 底部导航栏文字显示行为（默认始终显示，可在设置里改为仅当前页/不显示）
   NavigationDestinationLabelBehavior _navLabelBehavior =
       NavigationDestinationLabelBehavior.alwaysShow;
+  // 底部导航栏「只显示文字（隐藏图标）」（默认关闭）
+  bool _navTextOnly = false;
   // 字体来源（system / bundled（已废弃，等同 system）/ custom）
   FontSource _fontSource = FontSource.system;
   // 用户选择的字体文件路径（原生端拷贝到 filesDir 后的真实路径）
@@ -114,6 +118,7 @@ class ThemeProvider extends ChangeNotifier {
   bool get useOledBlack => _useOledBlack;
   double get displayScale => _displayScale;
   NavigationDestinationLabelBehavior get navLabelBehavior => _navLabelBehavior;
+  bool get navTextOnly => _navTextOnly;
   FontSource get fontSource => _fontSource;
   String? get customFontPath => _customFontPath;
   Color? get customTextColor => _customTextColor;
@@ -227,6 +232,7 @@ class ThemeProvider extends ChangeNotifier {
     _loadOledBlack();
     _loadDisplayScale();
     _loadNavLabelBehavior();
+    _loadNavTextOnly();
     _loadFontSource();
     _loadCustomTextColor();
     _loadArtistPhotoBackground();
@@ -240,7 +246,8 @@ class ThemeProvider extends ChangeNotifier {
     await Future.wait<void>([
       _loadThemeMode(), _loadDynamicColor(), _loadUseCoverSeedColor(),
       _loadAmStylePlayer(), _loadManualSeedColor(), _loadOledBlack(),
-      _loadDisplayScale(), _loadNavLabelBehavior(), _loadFontSource(),
+      _loadDisplayScale(), _loadNavLabelBehavior(), _loadNavTextOnly(),
+      _loadFontSource(),
       _loadCustomTextColor(), _loadArtistPhotoBackground(),
       _loadLyricDoubleTapToJump(), _loadBackgroundImage(),
       _loadAmPlayerBlur(), _loadEmphasizedTypography(),
@@ -254,6 +261,7 @@ class ThemeProvider extends ChangeNotifier {
     _themeMode = ThemeMode.system;
     _manualSeedColor = null;
     _navLabelBehavior = NavigationDestinationLabelBehavior.alwaysShow;
+    _navTextOnly = false;
     _loadedCustomFontFamily = null;
     _backgroundSeedColor = null;
     _amPlayerBlur = 30.0;
@@ -602,6 +610,22 @@ class ThemeProvider extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_navLabelBehaviorKey, value.name);
+  }
+
+  /// 加载「只显示文字（隐藏图标）」开关的持久化值（默认关闭）。
+  Future<void> _loadNavTextOnly() async {
+    final prefs = await SharedPreferences.getInstance();
+    _navTextOnly = prefs.getBool(_navTextOnlyKey) ?? false;
+    notifyListeners();
+  }
+
+  /// 设置底部导航栏「只显示文字（隐藏图标）」并持久化。
+  Future<void> setNavTextOnly(bool value) async {
+    if (_navTextOnly == value) return;
+    _navTextOnly = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_navTextOnlyKey, value);
   }
 
   void toggleTheme() {

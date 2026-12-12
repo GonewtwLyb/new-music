@@ -28,9 +28,20 @@ class PlaylistSongsResult {
 /// 「listid / global_collection_id 接口 + 本地缓存」解析逻辑，
 /// 避免出现第二套歌单解析实现（见改版计划四）。
 class PlaylistSongsLoader {
+  /// 换源歌单刷新节流间隔：间隔内重复进入直接复用缓存，不再请求。
+  static const _lxRefreshInterval = Duration(minutes: 5);
+
+  /// 各换源歌单上次成功拉取时间（key = lxpl:平台:id）。
+  static final Map<String, DateTime> _lxLastFetchAt = <String, DateTime>{};
+
   /// 「我的收藏」歌单的本地缓存 key。与歌单详情页一致：
   /// subscribedListId 优先，其次 listCreateListid，最后 id。
   static String? cacheKey(Playlist playlist, {required bool isInMyFavorites}) {
+    // 换源歌单（网易云/QQ/酷狗等）：按歌单 id（lxpl:平台:id）缓存，
+    // 进详情页先读缓存即「秒开」，无需每次等待网络请求。
+    if (playlist.id.startsWith('lxpl:')) {
+      return playlist.id;
+    }
     if (!isInMyFavorites) return null;
     final key =
         playlist.subscribedListId ?? playlist.listCreateListid ?? playlist.id;
@@ -79,12 +90,29 @@ class PlaylistSongsLoader {
     final lxRef = isAlbum ? null : parseLxRef(playlist.id, 'lxpl');
     final lxCatalog = lxRef == null ? null : lxCatalogFor(lxRef.platform);
     if (lxRef != null && lxCatalog != null) {
+      final key = cacheKey(playlist, isInMyFavorites: isInMyFavorites);
+      // 刷新节流：距上次成功拉取不足间隔且本地有缓存，直接复用缓存不再请求。
+      final last = key == null ? null : _lxLastFetchAt[key];
+      if (key != null &&
+          last != null &&
+          DateTime.now().difference(last) < _lxRefreshInterval) {
+        final cached =
+            await readCached(playlist, isInMyFavorites: isInMyFavorites);
+        if (cached.isNotEmpty) {
+          return PlaylistSongsResult(cached, true);
+        }
+      }
       try {
         final songs = await lxCatalog.playlistSongs(lxRef.rawId, limit: 200);
         final filtered = songs
             .where((song) => song.title.isNotEmpty && song.title != '-')
             .toList();
         // 请求成功即视为 API 成功：空歌单不应被当成网络失败提示重试。
+        // 成功结果写入本地缓存，下次进入先秒开再后台刷新。
+        if (filtered.isNotEmpty && key != null) {
+          FavoriteListsCache.savePlaylistSongs(key, filtered);
+          _lxLastFetchAt[key] = DateTime.now();
+        }
         return PlaylistSongsResult(filtered, true);
       } catch (_) {
         return const PlaylistSongsResult([], false);

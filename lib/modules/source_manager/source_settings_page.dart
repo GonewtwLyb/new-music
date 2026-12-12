@@ -210,6 +210,8 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
             const SizedBox(height: 8),
             _urlCacheCard(modeProvider, cs),
             const SizedBox(height: 12),
+            _prefetchCard(modeProvider, cs),
+            const SizedBox(height: 12),
             _downloadSettingsCard(cs),
             const SizedBox(height: 12),
             _mediaCacheCard(cs),
@@ -316,6 +318,52 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
                   '把取到的直链存到本地，重启后仍可秒开（落雪风格）。',
               },
               style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _prefetchCard(SourceModeProvider provider, ColorScheme cs) {
+    final count = provider.prefetchCount;
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('预取首数', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            const Text(
+              '起播后一次性为后面 N 首在线歌曲预取播放链接，切歌时可直接起播。'
+              '换源模式取链有速率限制，取链会串行执行；调小可减少并发与限流。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Text('预取数量'),
+                const Spacer(),
+                DropdownButton<int>(
+                  value: count,
+                  underline: const SizedBox.shrink(),
+                  items: List<int>.generate(7, (i) => i)
+                      .map(
+                        (n) => DropdownMenuItem(
+                          value: n,
+                          child: Text(n == 0 ? '关闭' : '$n 首'),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) async {
+                    if (value == null) return;
+                    await provider.setPrefetchCount(value);
+                  },
+                ),
+              ],
             ),
           ],
         ),

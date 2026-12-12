@@ -8,15 +8,13 @@ import 'package:provider/provider.dart';
 import '../../core/build_flags.dart';
 import '../../core/layout/bottom_chrome_dimens.dart';
 import '../../core/layout/responsive_layout.dart';
-import '../../core/services/desktop_lyric_service.dart';
-import '../../core/services/media_notification_service.dart';
-import '../../core/theme/app_dimens.dart';
+import '../../core/services/spectrum_disc_spin.dart';
 import '../../core/theme/motion_constants.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../data/models/song.dart';
-import '../../providers/favorites_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../providers/theme_provider.dart';
+import '../../widgets/marquee_text.dart';
 import '../../widgets/smart_artwork_image.dart';
 import 'player_bar_progress_painter.dart';
 import 'player_cover_morph_layer.dart';
@@ -33,22 +31,35 @@ import 'player_panel_frame.dart';
 /// 端点几何常量（设计像素）。与两处真身逐字节对齐，判据与
 /// `test/core/layout/bottom_bar_morph_layout_test.dart` 一致。
 ///
-/// 常驻条侧：高 = 进度 2 + 竖内边距 2×2 + 内容行 44；封面 44 / 圆角 6
-/// （`AppRadius.cover`）；左右内缩 = `kMiniPlayerBaseSideInset`。
+/// 常驻条侧：NetEase 式浮动胶囊 —— 高 = 进度 2 + 行上下各 6 + 封面 42 = 56；左右
+/// 悬浮留白 8、距底栏 6、圆角 28（= 半高，stadium）；封面**正圆 42**（半径 21，
+/// 与 `mini_player.dart` 的 pill 装饰逐值一致）。
 /// 胶囊侧：高 = `BottomChromeDimens.discDiameter`（64）；**可见封面 58 / 正圆**
 /// （= `secondary_mini_player.dart` 的 `_kCoverDecode`，容器 64 内居中 → 四周
 /// 3dp bezel；**不是**收起态圆盘的 56）；左右内缩 16（宿主
 /// `SafeArea`+`Padding(16,0,16,12)`）、圆角 = 直径/2。
-const double kMorphResidentBarHeight = 50.0;
+const double kMorphResidentBarHeight = 56.0;
+/// 常驻端胶囊圆角（= 半高，stadium）。
+const double kMorphResidentBarRadius = 28.0;
+/// 常驻端胶囊距屏幕左右缘的悬浮留白（`mini_player.dart` 的 pill 外边距）。
+const double kMorphResidentSideMargin = 8.0;
+/// 常驻端胶囊距底栏上缘的悬浮留白。
+const double kMorphResidentBottomMargin = 6.0;
+/// 内容行（封面行）上下内边距：上 = 封面顶距条顶 8（进度 2 + 6）。
+const double kMorphResidentRowVerticalInset = 6.0;
 const double kMorphResidentSideInset = 4.0;
 const double kMorphResidentCoverSize = BottomChromeDimens.miniPlayerCoverSize;
-const double kMorphResidentCoverRadius = AppRadius.cover;
-/// 常驻条封面顶端（条内局部坐标）= 进度条 2 + 内容行上内边距 2。
-const double kMorphResidentCoverTop = 4.0;
-/// 常驻条内容行起笔（屏幕坐标）= 左内缩 + 封面 + 8dp 间隙。
+/// 常驻端封面为正圆：圆角 = 直径 / 2（旋转圆盘的裁切半径）。
+const double kMorphResidentCoverRadius = kMorphResidentCoverSize / 2;
+/// 常驻条封面顶端（条内局部坐标）= 进度条 2 + 内容行上内边距 6。
+const double kMorphResidentCoverTop =
+    kPlayerBarProgressLineStroke + kMorphResidentRowVerticalInset;
+/// 常驻条内容行起笔（条内局部坐标）= 左内缩 + 封面 + 8dp 间隙。
 const double kMorphResidentTextLeft =
     kMorphResidentSideInset + kMorphResidentCoverSize + 8.0;
 const double kMorphResidentRowRight = 4.0;
+/// 常驻端控制条宽度 = 圆形播放 40 + 队列 40（胶囊端「播放 + 下一首」同宽）。
+const double kMorphResidentTrailingWidth = 80.0;
 
 const double kMorphCapsuleSideInset = 16.0;
 /// 圆盘端（collapse=1）的条宽 = [BottomChromeDimens.discDiameter]（64），由
@@ -74,7 +85,7 @@ const double kMorphCapsuleCoverInset =
 const double kMorphCapsuleTextLeft = 66.0;
 const double kMorphCapsuleRowRight = 10.0;
 
-/// 两端形态的矩形登记簿（**设计像素、锚点空间**，含底部净空）。
+/// 两端形态的矩形登记簿（**设计像素、锚点空间**）。
 ///
 /// **为什么是普通字段而不是 ValueNotifier**：登记发生在另一端 widget 的布局阶段，
 /// 若用 notifier 会在那一帧触发 `markNeedsBuild`（"setState during build"）。浮层本身
@@ -85,9 +96,10 @@ class BottomBarMorphRegistry {
 
   static final BottomBarMorphRegistry instance = BottomBarMorphRegistry._();
 
-  /// 常驻条矩形：`MiniPlayer` 自身 render box（锚点空间），底端 = 自身 box 底端
-  /// （有底栏时压在底栏上、无底栏时到屏底）。量法同 `mini_player.dart` 的
-  /// `_onRawDown`。
+  /// 常驻条**胶囊本体**矩形（锚点空间）：`MiniPlayer` 自身 box 内缩左右
+  /// `kMorphResidentSideMargin`、底端上抬 `kMorphResidentBottomMargin` +
+  /// 底部净空（净空本身不属于浮起胶囊，见 `mini_player.dart` 的
+  /// `_scheduleRegisterResidentRect`）。
   ///
   /// 只在自己的路由是栈顶（`ModalRoute.isCurrent`）且未让位时登记 —— 被 push
   /// 出来的页面盖住、或转场平移中的矩形都不是「结算态」几何，登记进去只会把
@@ -432,8 +444,6 @@ class MorphBarLayout {
     required this.rowTop,
     required this.rowBottom,
     required this.progressHeight,
-    required this.lyricOpacity,
-    required this.lyricWidthFactor,
     required this.rowOpacity,
     required this.coverRotation,
   });
@@ -462,22 +472,19 @@ class MorphBarLayout {
   /// 进度盒高：常驻条 = 贴顶 2dp 直线，胶囊 = 整条 64（内缘包边）。
   final double progressHeight;
 
-  /// 「桌面歌词」按钮（常驻条有、胶囊无）：不透明度与宽度收缩系数。
-  final double lyricOpacity;
-  final double lyricWidthFactor;
-
   /// 内容行（文字 + 按钮）整体不透明度：常驻端 1；胶囊端 = 1 − 收缩进度
   /// （圆盘态文字行已淡出，形变时随展开连续浮现）。
   final double rowOpacity;
 
-  /// 封面旋转角（弧度，绕封面中心）：圆盘端 = 冻结的 `_discAngle`，常驻端 0
-  /// —— 从旋转中的圆盘起飞时首帧与其逐角度对齐，向常驻条端旋正归零。
+  /// 封面旋转角（弧度，绕封面中心）：常驻端 = 常驻条当前自转角，胶囊端 =
+  /// 冻结的 `_discAngle` —— 起飞首帧与旋转圆盘逐角度对齐。
   final double coverRotation;
 }
 
 /// 解算交叉过渡几何（纯函数、无副作用）。
 ///
-/// 端点由两端**实测矩形**给出（[residentRect] / [capsuleRect]，含底端净空口径），
+/// 端点由两端**实测矩形**给出（[residentRect] / [capsuleRect]，均为**可见本体**
+/// 矩形：常驻端 = 浮动胶囊本体，不含两侧悬浮留白与距底栏留白），
 /// 故 `p == 0` 逐值等于常驻条端点、`p == 1` 逐值等于胶囊端点（见测试）。中间线性插值。
 MorphBarLayout resolveMorphBarLayout({
   required double p,
@@ -485,6 +492,9 @@ MorphBarLayout resolveMorphBarLayout({
   required Rect capsuleRect,
   double capsuleCollapse = 0.0,
   double capsuleDiscAngle = 0.0,
+  /// 常驻端封面的当前旋转角（常驻条封面是缓慢自转的正圆盘，见
+  /// `SpectrumDiscSpin`）。缺省 0 —— 静态封面调用点逐值不变。
+  double residentCoverRotation = 0.0,
 }) {
   final double t = p.isFinite ? p.clamp(0.0, 1.0) : 0.0;
   double l(double a, double b) => lerpDouble(a, b, t)!;
@@ -496,16 +506,19 @@ MorphBarLayout resolveMorphBarLayout({
   final double barLeft = l(residentRect.left, capsuleRect.left);
   final double barTop = l(residentRect.top, capsuleRect.top);
   final double barWidth = l(residentRect.width, capsuleRect.width);
-  // 常驻条端高度取**实测** `residentRect.height`（含底部净空 clearance）：真身高度
-  // = 内容 50 + `clearance.bottom`（无底栏 / 横屏侧栏 / 二级页时 ≈20dp），硬编码 50
-  // 会让端点矮一段、条底错位（2026-10-12 会诊 W3）。约定 `residentRect` 恒含净空
-  // （登记口径见 mini_player 的 `_scheduleRegisterResidentRect`，兜底见
-  // `_fallbackResidentRect`），故无需再加项。
+  // 常驻条端高度取**实测** `residentRect.height`：常驻端登记的就是**胶囊本体**
+  // 矩形（不含两侧悬浮留白与距底栏留白，见 mini_player 的
+  // `_scheduleRegisterResidentRect`，兜底见 `_fallbackResidentRect`），
+  // 硬编码会让端点矮一段、条底错位（2026-10-12 会诊 W3）。
   final double barHeight = l(
     residentRect.height,
     BottomChromeDimens.discDiameter,
   );
-  final double barRadius = l(0.0, BottomChromeDimens.discDiameter / 2);
+  // 常驻端是 stadium 圆角胶囊（28 = 半高），不是直角条。
+  final double barRadius = l(
+    kMorphResidentBarRadius,
+    BottomChromeDimens.discDiameter / 2,
+  );
 
   // 封面盒（条内局部）：两端都锚在**可见封面**的真实左上角 —— 常驻条 left = 4
   // （内容行内缩 4）、胶囊 left = 3（64 盒里 58 封面居中）；圆盘端封面 56 在
@@ -542,6 +555,15 @@ MorphBarLayout resolveMorphBarLayout({
     barWidth - kMorphCapsuleRowRight,
   );
 
+  // 封面旋转：两端都在自转，但相位彼此独立（常驻条走共享的
+  // `SpectrumDiscSpin`，胶囊走自己的 `_discAngle`）。取**最短角差**，避免形变
+  // 途中多转近一整圈；端点角度相差 2π 的整数倍，渲染上完全等价。
+  final double rotationStart = residentCoverRotation;
+  final double rotationDelta = _shortestAngleDelta(
+    rotationStart,
+    capsuleDiscAngle,
+  );
+
   return MorphBarLayout(
     t: t,
     barLeft: barLeft,
@@ -561,22 +583,26 @@ MorphBarLayout resolveMorphBarLayout({
     // 0/0（行居中于 64）。上行内缩取 `kMorphResidentCoverTop`（= 4，与封面顶端
     // 同源）——恒等于常驻条真身行盒，旧注释写的 2/2 与实际值不符。
     rowTop: l(kMorphResidentCoverTop, 0.0),
-    rowBottom: l(2.0, 0.0),
+    // 常驻条内容行下内边距 = 6（胶囊内为 0，行居中于 64）。
+    rowBottom: l(kMorphResidentRowVerticalInset, 0.0),
     progressHeight: l(kPlayerBarProgressLineStroke, barHeight),
-    lyricOpacity: 1.0 - t,
-    lyricWidthFactor: 1.0 - t,
     // 圆盘态文字行已淡出（真身 `textOpacity = 1 − t/0.6` 在 t=1 时为 0）：
-    // 端点取 1 − c，形变中随 t 连续浮现。胶囊端歌词按钮本就随 t 淡出，不叠乘。
+    // 端点取 1 − c，形变中随 t 连续浮现。
     rowOpacity: lerpDouble(1.0, 1.0 - c, t)!,
-    // 起飞帧与旋转中的圆盘逐角度对齐（端点 = 冻结角 × t），向常驻端归零。
-    coverRotation: capsuleDiscAngle * t,
+    coverRotation: rotationStart + rotationDelta * t,
   );
+}
+
+/// 角差归一到 (−π, π]：两端封面角度相位独立时取视觉上最短的一段旋转。
+double _shortestAngleDelta(double from, double to) {
+  final double raw = (to - from) % (2 * math.pi);
+  return raw > math.pi ? raw - 2 * math.pi : raw;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 共用内容原子（三方共用：常驻条 / 悬浮胶囊 / 交叉过渡浮层）
 //
-// 只抽**内容**（歌名·歌手文字块、播放控制、桌面歌词按钮），布局参数（左内缩、
+// 只抽**内容**（歌名·歌手文字块、播放控制 + 队列入口），布局参数（左内缩、
 // 行宽、对齐）留在各自容器里 —— 两端本就用同一份 `bodyMedium` /
 // `bodySmall(onSurfaceVariant)` 与同一套 `IconButton(visualDensity: compact)`，
 // 抽出来只为让浮层不再写**第三份行内容**（同一个文案/按钮只有一个实现）。
@@ -594,6 +620,7 @@ class PlayerBarText extends StatelessWidget {
     this.lineAlignment,
     this.miniLineAlign = Alignment.centerLeft,
     this.subtitleText,
+    this.marqueeTitle = false,
   });
 
   final Song song;
@@ -636,10 +663,18 @@ class PlayerBarText extends StatelessWidget {
   /// 居中，须传 [Alignment.center]，否则飞行层从贴左起飞、交棒瞬间文字跳左。
   final Alignment miniLineAlign;
 
+  /// 歌名用 [GentleScrollingText] 渲染（NetEase 迷你条口径：单行超宽时
+  /// 「起停往返」缓动滚动 + 两端渐隐），替代省略号。
+  ///
+  /// 缺省 false —— 交叉过渡浮层与悬浮胶囊仍用省略号单行，逐像素不变。
+  /// 仅在 [lineAlignment] 为空（[lineAlignment] 非空是浮层的行级插值口径）时
+  /// 生效，桩块宽度与两端文字块同源，形变起点矩形不受影响。
+  final bool marqueeTitle;
+
   @override
   Widget build(BuildContext context) {
     final lineAlign = lineAlignment;
-    Widget line(Text text) =>
+    Widget line(Widget text) =>
         lineAlign == null ? text : Align(alignment: lineAlign, child: text);
     // 行级插值时把「行盒」收缩到**该行文字自己的宽度**（`longestLine`）：
     // 否则被省略号截断的行会撑满容器宽（`TextAlign` 才有事可做的唯一场景），
@@ -662,14 +697,20 @@ class PlayerBarText extends StatelessWidget {
           : crossAxisAlignment,
       children: [
         line(
-          Text(
-            song.displayName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: textAlign,
-            textWidthBasis: textWidthBasis,
-            style: titleStyle,
-          ),
+          marqueeTitle && lineAlign == null
+              ? GentleScrollingText(
+                  song.displayName,
+                  style: titleStyle,
+                  textAlign: textAlign ?? TextAlign.start,
+                )
+              : Text(
+                  song.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: textAlign,
+                  textWidthBasis: textWidthBasis,
+                  style: titleStyle,
+                ),
         ),
         line(
           Text(
@@ -695,19 +736,67 @@ class PlayerBarText extends StatelessWidget {
   }
 }
 
-/// 底栏播放控制（播放/暂停 + 下一首），三方共用。
+/// 底栏播放控制（播放/暂停 + 下一首 / 队列），三方共用。
 ///
 /// [showNext] 为 false 时只渲染播放/暂停——TV 顶栏迷你条的下一首入口移出
-/// （完整播放页与通知栏均有等价入口，需求口径）。默认 true，既有调用点
-/// （常驻条 / 交叉过渡浮层）逐像素不变。
+/// （完整播放页与通知栏均有等价入口，需求口径）。默认 true。
+///
+/// [circularPlayButton] / [showQueueButton] 是 NetEase 迷你条口径的换装
+/// （圆形实心播放 + 队列入口），见各字段文档。
 class PlayerBarTransport extends StatelessWidget {
-  const PlayerBarTransport({super.key, required this.player, this.showNext = true});
+  const PlayerBarTransport({
+    super.key,
+    required this.player,
+    this.showNext = true,
+    this.circularPlayButton = false,
+    this.showQueueButton = false,
+    this.onQueuePressed,
+  });
 
   final PlayerProvider player;
   final bool showNext;
 
+  /// 圆形实心播放键（NetEase 迷你条口径：底色 `primary` / 图标 `onPrimary`）。
+  /// 缺省 false —— 浮层胶囊端与悬浮胶囊逐像素不变。
+  final bool circularPlayButton;
+
+  /// 队列（播放列表）入口，迷你条口径专用。
+  final bool showQueueButton;
+
+  /// 队列入口回调。浮层里传无操作（整条 `IgnorePointer`），只为保持按钮
+  /// enabled 着色，让端点与真身逐像素一致。
+  final VoidCallback? onQueuePressed;
+
+  /// 每个按钮槽位 40dp。
+  ///
+  /// 钉死槽位（`fixedSize` + `tapTargetSize.shrinkWrap`，不叠 `visualDensity`
+  /// ——两者同用会把 40 再压到 32）是为了跨平台尺寸确定：移动端默认
+  /// `MaterialTapTargetSize.padded` 会把 40 抬到 48，常驻端「圆形播放 + 队列」
+  /// 与胶囊端「播放 + 下一首」的条宽就不再相等，交叉过渡端点会错位。
+  static const double _slotSize = 40.0;
+
+  static ButtonStyle _slotStyle({Color? backgroundColor, Color? foregroundColor}) {
+    return IconButton.styleFrom(
+      backgroundColor: backgroundColor,
+      foregroundColor: foregroundColor,
+      fixedSize: const Size(_slotSize, _slotSize),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+  }
+
+  void _togglePlay() {
+    AppHaptics.click(HapticCategory.transport);
+    if (player.isPlaying) {
+      player.pause();
+    } else {
+      player.resume();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
     // 自建重绘边界（修「Windows 鼠标点暂停整窗卡一下」）：裸 `IconButton` 的
     // 水波画在按钮内层 `Material` 的 ink 层，`markNeedsPaint` 会冒泡到最近边界；
     // 迷你条/浮层外层没有边界时，一次点击会把整条底栏之外的内容一起重绘。
@@ -715,110 +804,43 @@ class PlayerBarTransport extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            icon: Icon(player.isPlaying ? Icons.pause : Icons.play_arrow),
-            onPressed: () {
-              AppHaptics.click(HapticCategory.transport);
-              if (player.isPlaying) {
-                player.pause();
-              } else {
-                player.resume();
-              }
-            },
-          ),
+          if (circularPlayButton)
+            IconButton.filled(
+              style: _slotStyle(
+                backgroundColor: colorScheme.primary,
+                foregroundColor: colorScheme.onPrimary,
+              ),
+              iconSize: 22,
+              tooltip: player.isPlaying ? '暂停' : '播放',
+              icon: Icon(player.isPlaying ? Icons.pause : Icons.play_arrow),
+              onPressed: _togglePlay,
+            )
+          else
+            IconButton(
+              style: _slotStyle(),
+              icon: Icon(player.isPlaying ? Icons.pause : Icons.play_arrow),
+              onPressed: _togglePlay,
+            ),
           if (showNext)
             IconButton(
-              visualDensity: VisualDensity.compact,
+              style: _slotStyle(),
               icon: const Icon(Icons.skip_next),
               onPressed: () {
                 AppHaptics.click(HapticCategory.transport);
                 player.next();
               },
             ),
+          if (showQueueButton)
+            IconButton(
+              style: _slotStyle(),
+              tooltip: '播放列表',
+              icon: const Icon(Icons.queue_music),
+              onPressed: onQueuePressed,
+            ),
         ],
       ),
     );
   }
-}
-
-/// 底栏「桌面歌词」按钮（常驻条有、胶囊无），常驻条与浮层共用。
-///
-/// [opacity]/[widthFactor] 供交叉过渡浮层把它**淡出并收掉宽度**（胶囊端没有这个
-/// 按钮）。常驻条侧两个参数保持 1.0，逐像素与改动前一致。
-class PlayerBarLyricButton extends StatelessWidget {
-  const PlayerBarLyricButton({
-    super.key,
-    required this.opacity,
-    required this.widthFactor,
-  });
-
-  final double opacity;
-  final double widthFactor;
-
-  @override
-  Widget build(BuildContext context) {
-    if (widthFactor <= 0.001 || opacity <= 0.001) {
-      return const SizedBox.shrink();
-    }
-    final colorScheme = Theme.of(context).colorScheme;
-    final enabled = DesktopLyricService.instance.enabled;
-    final button = IconButton(
-      visualDensity: VisualDensity.compact,
-      tooltip: enabled ? '关闭桌面歌词' : '开启桌面歌词',
-      icon: Icon(
-        enabled ? Icons.lyrics : Icons.lyrics_outlined,
-        color: enabled ? colorScheme.primary : null,
-      ),
-      onPressed: () => toggleDesktopLyricFromBar(context),
-    );
-    if (opacity >= 1.0 && widthFactor >= 1.0) return button;
-    return ClipRect(
-      child: Align(
-        alignment: Alignment.centerLeft,
-        widthFactor: widthFactor.clamp(0.0, 1.0),
-        child: Opacity(opacity: opacity.clamp(0.0, 1.0), child: button),
-      ),
-    );
-  }
-}
-
-/// 切换桌面歌词并同步通知栏状态（常驻条侧与交叉过渡浮层共用，逐字等于
-/// `mini_player.dart` 改动前那段 `onPressed`）。
-Future<void> toggleDesktopLyricFromBar(BuildContext context) async {
-  await DesktopLyricService.instance.toggle();
-  if (!context.mounted) return;
-  (context as Element).markNeedsBuild();
-  // 同步通知栏"桌面歌词"按钮状态
-  final player = context.read<PlayerProvider>();
-  final song = player.currentSong;
-  // 收藏状态需实时查询，避免暂停时显示为未收藏
-  bool isFavorited = false;
-  if (song != null) {
-    try {
-      isFavorited = context.read<FavoritesProvider>().isFavorite(song.id);
-    } catch (_) {}
-  }
-  await MediaNotificationService.updateNotification(
-    // 用 displayName 剥离 .mp3 等后缀，避免标题显示文件名
-    title: song?.displayName ?? '',
-    artist: song?.artist ?? '',
-    artUrl: song?.artworkUri,
-    isPlaying: player.isPlaying,
-    position: player.position,
-    // 时长兜底：_duration 为空时用曲目元数据自带的总时长（见
-    // PlayerProvider._pushNotification 的同口径注释）。
-    duration: player.duration ?? song?.duration ?? Duration.zero,
-    desktopLyricEnabled: DesktopLyricService.instance.enabled,
-    isFavorited: isFavorited,
-    // 与 PlayerProvider._pushNotification 同口径：Windows 侧发布到 SMTC，
-    // 供第三方任务栏歌词工具做身份/匹配/时间轴外推。
-    album: song?.album ?? '',
-    albumArtist: song?.artist ?? '',
-    playbackRate: player.speed,
-    loopMode: player.loopMode.name,
-    shuffleEnabled: player.shuffleEnabled,
-  );
 }
 
 /// 底栏文字样式的唯一取值处（两形态本就同值：`bodyMedium` / `bodySmall(onSurfaceVariant)`）。
@@ -929,6 +951,11 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
   PlayerProvider? _transportPlayer;
   bool? _transportPlaying;
   Widget? _transport;
+
+  /// 常驻端换装槽（圆形播放 + 队列）：详见 [_residentTransportFor]。
+  PlayerProvider? _residentTransportPlayer;
+  bool? _residentTransportPlaying;
+  Widget? _residentTransport;
 
   @override
   void dispose() {
@@ -1092,6 +1119,10 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
       capsuleRect: capsuleRect,
       capsuleCollapse: collapse,
       capsuleDiscAngle: discAngle,
+      // 常驻端封面也是自转圆盘（`mini_player.dart` 与 `SpectrumDiscSpin` 同相位）：
+      // 起点取**当前**相位，否则飞行首帧会从 0 角硬切（旋转中的封面"跳一下"）。
+      // 相位由共享节拍推进，浮层逐帧重建时现取即可，无需另建监听。
+      residentCoverRotation: SpectrumDiscSpin.instance.angle.value,
     );
     // 文字样式内联（与 `playerBarTextStyles` 逐值同源），复用上面已取好的
     // theme 两个 aspect，省掉每帧两次额外的 InheritedWidget 查找。
@@ -1143,8 +1174,8 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
                 borderRadius: BorderRadius.circular(layout.barRadius),
                 child: Stack(
                   children: [
-                    // 底色（含底部净空）：与两端同源取色（resolveMiniPlayerBackground），
-                    // 端点处与真身逐像素同值。
+                    // 底色：胶囊本体（左右 8 / 距底栏 6 的悬浮留白不属于条体）与
+                    // 两端同源取色（resolveMiniPlayerBackground），端点处与真身同值。
                     Positioned.fill(child: ColoredBox(color: background)),
                     // 进度：同一个 painter 从贴顶直线（formT=0）连续变形为内缘包边
                     // （formT=1）。盒子高由 2 插值到整条高，中心线随之张开。
@@ -1171,12 +1202,13 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
                         ),
                       ),
                     ),
-                    // 封面：44/圆角 6 → 58/正圆（圆盘端 56）。盒（left/top/size/
+                    // 封面：42/正圆 → 58/正圆（圆盘端 56）。盒（left/top/size/
                     // radius）由 `resolveMorphBarLayout` 逐帧插值，且两端逐值锚在
                     // 真身可见封面上；位图解码尺寸恒为胶囊档 58（见
                     // `_MorphCoverArtwork`），由 FittedBox 承担缩放，避免逐帧换
-                    // 解码尺寸。圆盘起飞时按冻结角旋转、向常驻端归零（Transform
-                    // 在 Clip 内侧，旋转中也不会溢出封面盒裁切）。
+                    // 解码尺寸。两端都是自转圆盘：常驻端取常驻条当前角、圆盘端取
+                    // 冻结角，按最短角差连续旋转（Transform 在 Clip 内侧，旋转中
+                    // 也不会溢出封面盒裁切）。
                     Positioned(
                       left: layout.coverLeft,
                       top: layout.coverTop,
@@ -1197,8 +1229,9 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
                         ),
                       ),
                     ),
-                    // 内容行：文字块 + 桌面歌词按钮（渐隐收缩）+ 播放控制。
-                    // 圆盘端整行已隐（rowOpacity = 1 − collapse），随形变连续浮现。
+                    // 内容行：文字块 + 播放控制（常驻端「圆形播放 + 队列」与胶囊端
+                    // 「扁平播放 + 下一首」交叉让位）。圆盘端整行已隐
+                    // （rowOpacity = 1 − collapse），随形变连续浮现。
                     Positioned(
                       left: layout.rowLeft,
                       right: layout.barWidth - layout.rowRight,
@@ -1207,33 +1240,49 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
                       child: Opacity(
                         opacity: layout.rowOpacity.clamp(0.0, 1.0),
                         child: Row(
-                        children: [
-                          Expanded(
-                            child: PlayerBarText(
-                              key: const ValueKey('morph-bar-text'),
-                              song: song,
-                              titleStyle: titleStyle,
-                              subtitleStyle: subtitleStyle,
-                              // 行级对齐连续插值：两端逐值等于常驻条「两行贴左」
-                              // 与胶囊「每行居中」，中途不再有对齐突变。
-                              // **不传 `textAlign`**：那是离散枚举，按 t 硬切会
-                              // 在中段留一条可见台阶（旧写法 `t < 0.5 ? start :
-                              // center`，实测长标题 5.5px）；`lineAlignment`
-                              // 配合 `longestLine` 之后，行盒收缩到行宽，摆位
-                              // 全由这条连续的 `Align` 承担，两端与真身逐值等价。
-                              lineAlignment: Alignment.lerp(
-                                Alignment.centerLeft,
-                                Alignment.center,
-                                layout.t,
+                          children: [
+                            Expanded(
+                              child: PlayerBarText(
+                                key: const ValueKey('morph-bar-text'),
+                                song: song,
+                                titleStyle: titleStyle,
+                                subtitleStyle: subtitleStyle,
+                                // 行级对齐连续插值：两端逐值等于常驻条「两行贴左」
+                                // 与胶囊「每行居中」，中途不再有对齐突变。
+                                // **不传 `textAlign`**：那是离散枚举，按 t 硬切会
+                                // 在中段留一条可见台阶（旧写法 `t < 0.5 ? start :
+                                // center`，实测长标题 5.5px）；`lineAlignment`
+                                // 配合 `longestLine` 之后，行盒收缩到行宽，摆位
+                                // 全由这条连续的 `Align` 承担，两端与真身逐值等价。
+                                lineAlignment: Alignment.lerp(
+                                  Alignment.centerLeft,
+                                  Alignment.center,
+                                  layout.t,
+                                ),
                               ),
                             ),
-                          ),
-                          PlayerBarLyricButton(
-                            opacity: layout.lyricOpacity,
-                            widthFactor: layout.lyricWidthFactor,
-                          ),
-                          _transportFor(player),
-                        ],
+                            // 两端控制条同为 80dp 宽、右缘一致（常驻端 40 圆 +
+                            // 40 队列；胶囊端 40 播放 + 40 下一首），故端点处
+                            // 只露一端即与真身逐像素一致，中途按 t 交叉让位。
+                            SizedBox(
+                              width: kMorphResidentTrailingWidth,
+                              child: Stack(
+                                alignment: Alignment.centerRight,
+                                children: [
+                                  if (layout.t < 0.999)
+                                    Opacity(
+                                      opacity: 1 - layout.t,
+                                      child: _residentTransportFor(player),
+                                    ),
+                                  if (layout.t > 0.001)
+                                    Opacity(
+                                      opacity: layout.t,
+                                      child: _transportFor(player),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -1247,11 +1296,8 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
     );
   }
 
-  /// 静态子件（[PlayerBarTransport]）复用：内容只随播放态变、**不随 visible 变**，
-  /// 按 (player 实例, isPlaying) 记忆化，形变期间不逐帧重建那排按钮。
-  ///
-  /// **不缓存 `PlayerBarLyricButton`**：它的 `opacity`/`widthFactor` 逐帧吃
-  /// `layout.t`（`1 → 0` 的淡出收缩），无条件缓存会把它钉死在某个中间态。
+  /// 胶囊端静态子件（[PlayerBarTransport]）复用：内容只随播放态变、**不随
+  /// visible 变**，按 (player 实例, isPlaying) 记忆化，形变期间不逐帧重建按钮。
   Widget _transportFor(PlayerProvider player) {
     final bool playing = player.isPlaying;
     final Widget? cached = _transport;
@@ -1264,11 +1310,38 @@ class _MorphBarLayerState extends State<_MorphBarLayer> {
     _transportPlaying = playing;
     return _transport = PlayerBarTransport(player: player);
   }
+
+  /// 常驻端换装（圆形播放 + 队列）：与 `mini_player.dart` 的 pill 同构，同为
+  /// 80dp 宽（40 圆 + 40 队列，见 [kMorphResidentTrailingWidth]）。
+  ///
+  /// 浮层整条 `IgnorePointer`，队列回调只为让按钮保持 enabled 着色（端点处与
+  /// 真身逐像素一致），永远不会被点到。
+  Widget _residentTransportFor(PlayerProvider player) {
+    final bool playing = player.isPlaying;
+    final Widget? cached = _residentTransport;
+    if (cached != null &&
+        identical(_residentTransportPlayer, player) &&
+        _residentTransportPlaying == playing) {
+      return cached;
+    }
+    _residentTransportPlayer = player;
+    _residentTransportPlaying = playing;
+    return _residentTransport = PlayerBarTransport(
+      player: player,
+      showNext: false,
+      circularPlayButton: true,
+      showQueueButton: true,
+      onQueuePressed: _ignoreTap,
+    );
+  }
+
+  static void _ignoreTap() {}
 }
 
-/// 常驻条矩形缺失时的兜底：贴内容底端、内容区全宽、内容高 50。
+/// 常驻条矩形缺失时的兜底：贴内容底端、**胶囊本体**（左右各内缩 8、距底栏 6、
+/// 高 56）。
 ///
-/// 底端净空 = safeBottom + 底栏槽位高（有底栏时常驻条压在底栏上方）。旧版兜底
+/// 底端净空 = safeBottom + 底栏槽位高（有底栏时胶囊悬浮在底栏上方）。旧版兜底
 /// 底端落在屏底、漏了整段净空 —— 真机手机会差一个安全区（会诊 D4：24dp）。
 /// 横屏 rail 布局由调用方传 [leadingReserve]（rail+分隔线保留宽）与
 /// navBarHeight=0：常驻条在 body 内从 rail 右缘起、屏底没有底栏。
@@ -1281,10 +1354,19 @@ Rect _fallbackResidentRect(
 }) {
   final double bottom = (height - safeBottom - navBarHeight).clamp(0.0, height);
   final double left = leadingReserve.clamp(0.0, width);
+  final double pillLeft = (left + kMorphResidentSideMargin).clamp(0.0, width);
+  final double pillRight = (width - kMorphResidentSideMargin).clamp(
+    pillLeft,
+    width,
+  );
+  final double pillBottom = (bottom - kMorphResidentBottomMargin).clamp(
+    0.0,
+    height,
+  );
   return Rect.fromLTWH(
-    left,
-    (bottom - kMorphResidentBarHeight).clamp(0.0, height),
-    (width - left).clamp(0.0, width),
+    pillLeft,
+    (pillBottom - kMorphResidentBarHeight).clamp(0.0, height),
+    pillRight - pillLeft,
     kMorphResidentBarHeight,
   );
 }
@@ -1315,7 +1397,7 @@ class _MorphCoverArtworkState extends State<_MorphCoverArtwork> {
     if (cached != null && _signature == signature) return cached;
     // 解码尺寸恒取**两端里最大的可见尺寸**（= 胶囊档 58，即
     // `secondary_mini_player.dart` 的 `_kCoverDecode`）：① FittedBox 向下缩到
-    // 44 是降采样，任意中间帧都不糊、更不会在 p→1 端被放大；② `size` 参与
+    // 42（常驻端正圆封面直径）是降采样，任意中间帧都不糊、更不会在 p→1 端被放大；② `size` 参与
     // `SmartArtworkImage` 的 `cacheWidth`（image key），与胶囊**同键同档**——
     // 旧值 56 三方独有，每次飞行都是全新一档 → 首帧必走占位/淡入（「切换瞬间
     // 封面闪烁」的直接来源）；改成胶囊同键后，胶囊此前展示过就是缓存命中，

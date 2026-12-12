@@ -712,6 +712,165 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (notify && !_isDisposed) notifyListeners();
   }
 
+  // —— 起播静默卡死看门狗 ——
+  //
+  // 专治「直链解析 / 装载都成功、播放命令也下发了，但音频流始终出不了数据，
+  // 平台位置纹丝不动」这一静默卡死：此时既不抛 error 事件、处理态又停在
+  // loading / buffering（或 ready 却不出声），UI 会永远停在「缓冲中 0:00 /
+  // -0:00」且毫无提示。既有的 CDN 限速看门狗只覆盖「position ≥ 45s、平台确实
+  // 在播」的中途降速，起播段（0s 附近）与「根本没出声」都覆盖不到，故单列本
+  // 看门狗：装载成功后启动，位置真正推进（或换歌 / 暂停 / 播完）即撤除。
+  Timer? _playbackStallWatchdog;
+  int? _playbackStallWatchdogRequest;
+  Duration _playbackStallWatchdogLastPos = Duration.zero;
+  int _playbackStallWatchdogIdleTicks = 0;
+
+  /// 起播卡死的静默自动恢复次数与所属歌曲（换歌即清零）。
+  String? _playbackStallRecoverySongId;
+  int _playbackStallSilentRecoveries = 0;
+
+  /// 采样间隔：每 3s 判一次位置有没有前进。
+  static const Duration _playbackStallSampleInterval = Duration(seconds: 3);
+
+  /// 连续多少拍「没出声且位置不前进」才判定卡死。6 × 3s ≈ 18s — 装载窗口本身
+  /// 有 15s 上限，正常起播最迟十几秒内必出声；18s 仍一动不动才兜底，阈值偏松
+  /// 以避免误伤慢网首次缓冲。
+  static const int _playbackStallIdleTicksThreshold = 6;
+
+  /// 单曲在判定为非装载类静默卡死时，最多静默自动恢复几次（重解析 + 重载）。
+  ///
+  /// 只给 1 次会让「放着放着停了」永久停在卡死态、必须回前台手动重试才恢复：
+  /// 后台播放时进程被压/网络瞬时中断造成的重缓冲很常见，一次恢复往往不够。
+  /// 这里给足预算并逐次放宽判定阈值（见 [_playbackStallIdleTicksThresholdNow]），
+  /// 形成轻量退避——瞬时卡顿能自愈，真正坏掉的地址也不会被高频重试（预算
+  /// 耗尽后仍停在可点击重试的提示条，不会无限循环）。
+  static const int _playbackStallMaxSilentRecoveries = 4;
+
+  /// 已判定「播放卡死、自动恢复用尽」：驱动 UI 显示可重试的提示条，绝不静默。
+  bool _playbackStalled = false;
+  bool get isPlaybackStalled => _playbackStalled;
+
+  /// 卡死提示文案；喂给 [PlaybackStatusFeedback] 时会绕过换源静默，
+  /// 确保「放着放着放不了了」一定有明确提示（可点击重试）。
+  String? get playbackStallMessage =>
+      _playbackStalled ? '播放卡住了，请重试或切换歌曲' : null;
+
+  void _armPlaybackStallWatchdog(int request) {
+    _playbackStallWatchdog?.cancel();
+    _playbackStallWatchdogRequest = request;
+    _playbackStallWatchdogLastPos = _lastPlatformPosition;
+    _playbackStallWatchdogIdleTicks = 0;
+    _playbackStallWatchdog = Timer.periodic(
+      _playbackStallSampleInterval,
+      (_) => _tickPlaybackStallWatchdog(),
+    );
+  }
+
+  void _disarmPlaybackStallWatchdog() {
+    _playbackStallWatchdog?.cancel();
+    _playbackStallWatchdog = null;
+    _playbackStallWatchdogRequest = null;
+    _playbackStallWatchdogLastPos = Duration.zero;
+    _playbackStallWatchdogIdleTicks = 0;
+  }
+
+  void _tickPlaybackStallWatchdog() {
+    if (_isDisposed) {
+      _disarmPlaybackStallWatchdog();
+      return;
+    }
+    final request = _playbackStallWatchdogRequest;
+    if (request == null ||
+        _currentSong == null ||
+        !_isPlaybackRequestCurrent(request)) {
+      // 请求作废 / 换歌 / 用户暂停：不再需要看门狗。
+      _disarmPlaybackStallWatchdog();
+      return;
+    }
+    // 解析 / 手动重试 / 网络自愈在途：让位给既有链路，本拍不计。
+    if (_isResolvingUrl ||
+        _manualRetryRequest != null ||
+        _autoRecoveryActive ||
+        _retryFailedTimer != null) {
+      _playbackStallWatchdogLastPos = _lastPlatformPosition;
+      _playbackStallWatchdogIdleTicks = 0;
+      return;
+    }
+    final state = _processingState;
+    // 播完 / 停止不是卡死（播完切歌另有链路）。
+    if (state == just_audio.ProcessingState.completed ||
+        state == just_audio.ProcessingState.idle) {
+      _disarmPlaybackStallWatchdog();
+      return;
+    }
+    final pos = _lastPlatformPosition;
+    final advanced = pos - _playbackStallWatchdogLastPos;
+    _playbackStallWatchdogLastPos = pos;
+    final platformPlaying = _audioService?.player.playing ?? false;
+    // 真正出声：平台在播、处理态 ready、位置确有前进 —— 起播成功，撤除看门狗。
+    if (platformPlaying &&
+        state == just_audio.ProcessingState.ready &&
+        advanced > Duration.zero) {
+      _disarmPlaybackStallWatchdog();
+      return;
+    }
+    _playbackStallWatchdogIdleTicks++;
+    if (_playbackStallWatchdogIdleTicks < _playbackStallIdleTicksThresholdNow) {
+      return;
+    }
+    unawaited(_handlePlaybackStallDetected(request));
+  }
+
+  /// 当前这一轮判定卡死所需的「无进展采样拍数」：基础阈值 18s，每静默恢复过
+  /// 一次就再多等一拍（3s），形成 18s / 21s / 24s … 的轻量退避。
+  int get _playbackStallIdleTicksThresholdNow =>
+      _playbackStallIdleTicksThreshold + _playbackStallSilentRecoveries;
+
+  Future<void> _handlePlaybackStallDetected(int request) async {
+    if (_isDisposed || !_isPlaybackRequestCurrent(request)) return;
+    final song = _currentSong;
+    if (song == null) {
+      _disarmPlaybackStallWatchdog();
+      return;
+    }
+    // 恢复次数按歌曲记账：换歌（id 变化）才清零，同曲重试不重置预算。
+    if (_playbackStallRecoverySongId != song.id) {
+      _playbackStallRecoverySongId = song.id;
+      _playbackStallSilentRecoveries = 0;
+    }
+    _logPlaybackEvent(
+      'playback.stalled',
+      request: request,
+      song: song,
+      entry: 'playback_stall_watchdog',
+      outcome: 'noProgress',
+      retryable: true,
+      attempt: _playbackStallSilentRecoveries,
+    );
+    // 尚未登记任何失败（装载成功但不出声）：先静默自动恢复一次（重解析 + 重载）。
+    // 若已有 [_resolveError]（装载/取链失败），重试交给既有网络自愈流程，这里不重复。
+    final canSilentlyRecover = _resolveError == null &&
+        song.isOnline &&
+        _playbackStallSilentRecoveries < _playbackStallMaxSilentRecoveries;
+    if (canSilentlyRecover) {
+      _playbackStallSilentRecoveries++;
+      _playbackStallWatchdogIdleTicks = 0;
+      // retryCurrentPlayback 会重新解析地址并重载；成功后由 [_setUrlAndPlay]
+      // 随新请求重新武装看门狗，失败则由其 catch 分支重新武装。
+      await retryCurrentPlayback();
+      return;
+    }
+    // 自动恢复用尽（或本就是装载失败）：明确告知用户，绝不静默停在「缓冲中」。
+    _playbackStalled = true;
+    _disarmPlaybackStallWatchdog();
+    if (!_isDisposed) {
+      notifyListeners();
+      try {
+        showToast('「${song.displayName}」播放卡住了，已停止尝试', long: true);
+      } catch (_) {}
+    }
+  }
+
   /// audio_service 实例（歌曲信息页读取源格式用）。
   dynamic get audioService => _audioService;
 
@@ -858,6 +1017,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _diagnosticRequestClock = Stopwatch()..start();
     _isResolvingUrl = false;
     _manualRetryRequest = null;
+    // 新的播放意图：清掉上一次「播放卡死」提示，并撤掉旧看门狗（本次装载成功后会重新武装）。
+    _playbackStalled = false;
+    _disarmPlaybackStallWatchdog();
     // 新请求＝新的播放意图：开始盯「平台什么时候真的开始播」（起步延迟提示）。
     // 平台此刻已经在播（切歌时旧歌还在响）就不盯：那一路该由 loading/buffering
     // 处理态负责，否则切歌的瞬间会闪一下无意义的「缓冲中」。
@@ -3323,6 +3485,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _isPlayingMvAudio = false;
     _mvFallbackAttemptedRequest = null;
     _mvAudioFallbackFailureReason = '';
+    // 切歌重置「起播卡死」恢复预算（同曲不重置，见 _handlePlaybackStallDetected）。
+    _playbackStallRecoverySongId = null;
+    _playbackStallSilentRecoveries = 0;
   }
 
   /// 后台预取 CDN 播放 URL，供卡死时直接使用（免 API 等待）。
@@ -5608,6 +5773,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             _failResolution(song, _resolveErrorText(song));
             _isPlaying = false;
             notifyListeners();
+            // 播放命令异步报错：同样武装看门狗，自愈耗尽后兜底提示。
+            _armPlaybackStallWatchdog(request);
           },
         );
         _logPlaybackEvent(
@@ -5617,6 +5784,11 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           elapsed: loadTimer.elapsed,
           outcome: 'accepted',
         );
+        // 装载成功且已下发播放命令：武装「起播静默卡死」看门狗。
+        // 平台若迟迟不出声（位置不前进），超时后自动恢复或明确提示，避免永远「缓冲中」。
+        if (_isPlaybackRequestCurrent(request) && !_isDisposed) {
+          _armPlaybackStallWatchdog(request);
+        }
       }
       return true;
     } catch (error) {
@@ -5643,6 +5815,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
         try {
           _updateNotification();
         } catch (_) {}
+        // 装载失败也武装看门狗：若自愈流程耗尽仍毫无进展，超时后兜底提示，
+        // 避免换源静默模式下「缓冲中」一直挂着却不给任何反馈。
+        _armPlaybackStallWatchdog(request);
       }
       return false;
     } finally {
@@ -6019,6 +6194,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       await _audioService?.playCommand();
       if (!_isPlaybackRequestCurrent(playbackRequest)) return;
       _completionReadyRequest = playbackRequest;
+      // 恢复播放也武装起播看门狗：万一恢复后平台不出声，同样有兜底。
+      _armPlaybackStallWatchdog(playbackRequest);
       _saveState();
       if (notifyRoom) {
         _notifyPlaybackStateToRoom(true);
@@ -6069,6 +6246,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       _completionReadyRequest = playbackRequest;
     }
     if (!_isPlaybackRequestCurrent(playbackRequest) || _isDisposed) return;
+    // 恢复播放已下发：武装起播看门狗（见 [_armPlaybackStallWatchdog]）。
+    _armPlaybackStallWatchdog(playbackRequest);
     _saveState();
     // 用户主动恢复播放：通告房间
     if (notifyRoom) {
@@ -8747,6 +8926,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _crossfadeSubscription = null;
     _playStartGraceTimer?.cancel();
     _playStartGraceTimer = null;
+    _disarmPlaybackStallWatchdog();
     _sleepTimerTicker?.cancel();
     _sleepTimerTicker = null;
     sleepTimerRemainingNotifier.dispose();

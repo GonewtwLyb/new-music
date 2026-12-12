@@ -295,10 +295,15 @@ class ScriptSource implements MusicSource {
         .toList();
   }
 
+  /// 最近一次取链失败时脚本抛出的原始错误文案（供上层以副标题形式展示）。
+  String? _lastUrlError;
+  String? get lastUrlError => _lastUrlError;
+
   @override
   Future<ResolvedUrl?> getSongUrl(Song song, AudioQuality want) async {
     await ensureReady();
     if (_lxMode) return _lxGetSongUrl(song, want);
+    _lastUrlError = null;
     final info = SongIdentity.fromSong(song).toScriptInfo(_scriptSource);
     // 同脚本内逐级降档：flac24bit→flac→320→128，拿不到再交给上层跨源回落。
     final budget = Stopwatch()..start();
@@ -311,12 +316,14 @@ class ScriptSource implements MusicSource {
           [info, code],
         );
       } on SourceException catch (e) {
+        _lastUrlError = e.message;
         if (_isTooManyRequests(e)) rethrow;
         continue;
       }
       final resolved = _urlFromLegacyRaw(raw, code);
       if (resolved != null && resolved.url.isNotEmpty) {
         _urlFailStreak = 0;
+        _lastUrlError = null;
         return resolved;
       }
     }
@@ -516,6 +523,7 @@ class ScriptSource implements MusicSource {
   }
 
   Future<ResolvedUrl?> _lxGetSongUrl(Song song, AudioQuality want) async {
+    _lastUrlError = null;
     final key = _lxSourceKey(song);
     if (key == null || !_lxSources.containsKey(key)) return null;
     // 在该源声明的音质内，从所选逐级向下尝试（flac24bit→flac→320k→128k）。
@@ -526,12 +534,14 @@ class ScriptSource implements MusicSource {
       try {
         raw = await _lxInvoke('musicUrl', key, song, quality: quality);
       } on SourceException catch (e) {
+        _lastUrlError = e.message;
         if (_isTooManyRequests(e)) rethrow;
         continue;
       }
       final resolved = _lxUrlFromRaw(raw, quality);
       if (resolved != null && resolved.url.isNotEmpty) {
         _urlFailStreak = 0;
+        _lastUrlError = null;
         return resolved;
       }
     }

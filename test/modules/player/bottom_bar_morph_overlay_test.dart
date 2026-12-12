@@ -108,9 +108,10 @@ void main() {
     kBarFormFlightActive.value = true;
     await tester.pump();
     expect(find.byKey(_kBarTextKey), findsOneWidget);
-    // 两端共享的播放控制与桌面歌词按钮都在（浮层不写第三份行内容）。
-    expect(find.byType(PlayerBarTransport), findsOneWidget);
-    expect(find.byType(PlayerBarLyricButton), findsOneWidget);
+    // 浮层复用共享的播放控制原子（不在浮层里另写第三份行内容）：常驻端「圆形播放
+    // + 队列」与胶囊端「播放 + 下一首」在 80dp 槽位里随 t 交叉让位，任一帧至少
+    // 一簇在树上。
+    expect(find.byType(PlayerBarTransport), findsWidgets);
 
     // 关窗（收敛到端点）即收干净。
     kBarFormFlightActive.value = false;

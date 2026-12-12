@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import '../../data/repositories/player_snapshot_cache.dart';
 import 'barrage_spread.dart';
 import 'danmaku_entry.dart';
 import 'danmaku_parser.dart';
@@ -66,6 +69,19 @@ const Duration _songBarrageCacheTtl = Duration(minutes: 10);
 
 final Map<String, _CachedSongBarrage> _songBarrageCache = {};
 
+/// 磁盘快照的 bucket。
+const String _songBarrageBucket = 'song_barrage';
+
+/// 本进程写过的磁盘快照 key（供 [clearSongBarrageCache] 一并丢弃）。
+final Set<String> _songBarrageDiskKeys = {};
+
+/// 磁盘快照 key：`hash::<durationMs>`。
+///
+/// 带上总时长是因为弹幕时间轴按它铺开：同一个 hash 换了剪辑/伴奏版本时，
+/// 旧时间轴会整体错位，宁可当作未命中重拉。
+String _songBarrageDiskKey(String hash, Duration songDuration) =>
+    '$hash::${songDuration.inMilliseconds}';
+
 /// 串行拉取歌曲弹幕并聚合成一条时间轴。
 ///
 /// [fetchPage] 由调用方注入（生产代码传 `KugouApiClient().getSongBarrage` 的包装，
@@ -86,6 +102,21 @@ Future<List<DanmakuEntry>> fetchSongBarragePages({
   if (cached != null) {
     if (!cached.expired) return cached.entries;
     _songBarrageCache.remove(hash);
+  }
+
+  // 内存未命中 → 读磁盘快照：进程重启/冷启动也能秒开，不用先等 3 页网络。
+  final diskKey = _songBarrageDiskKey(hash, songDuration);
+  final diskEntries = _entriesFromSnapshot(
+    await PlayerSnapshotCache.instance.read(_songBarrageBucket, diskKey),
+  );
+  if (diskEntries.isNotEmpty) {
+    // 回填内存缓存，顺手把 10 分钟 TTL 重新起算（原内存缓存语义不变）。
+    _songBarrageCache[hash] = _CachedSongBarrage(
+      diskEntries,
+      DateTime.now().add(_songBarrageCacheTtl),
+    );
+    _songBarrageDiskKeys.add(diskKey);
+    return diskEntries;
   }
 
   final seenIds = <String>{};
@@ -116,12 +147,42 @@ Future<List<DanmakuEntry>> fetchSongBarragePages({
       entries,
       DateTime.now().add(_songBarrageCacheTtl),
     );
+    _songBarrageDiskKeys.add(diskKey);
+    await PlayerSnapshotCache.instance.write(_songBarrageBucket, diskKey, {
+      'v': 1,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+      'hash': hash,
+      'durationMs': songDuration.inMilliseconds,
+      'items': entries.map((e) => e.toJson()).toList(),
+    });
+  }
+  return entries;
+}
+
+/// 从磁盘快照还原弹幕条目；结构不符时返回空（当作未命中）。
+List<DanmakuEntry> _entriesFromSnapshot(Map<String, dynamic>? snapshot) {
+  if (snapshot == null) return const [];
+  final items = snapshot['items'];
+  if (items is! List) return const [];
+  final entries = <DanmakuEntry>[];
+  for (final item in items) {
+    if (item is! Map) continue;
+    final entry = DanmakuEntry.fromJson(item.cast<String, dynamic>());
+    if (entry.text.trim().isEmpty) continue;
+    entries.add(entry);
   }
   return entries;
 }
 
 /// 清空进程内歌曲弹幕缓存（供测试与「手动刷新」使用）。
-void clearSongBarrageCache() => _songBarrageCache.clear();
+void clearSongBarrageCache() {
+  _songBarrageCache.clear();
+  // 磁盘快照一并丢弃：否则下一次取数会立刻读回同一份旧数据，「手动刷新」形同虚设。
+  for (final diskKey in _songBarrageDiskKeys) {
+    unawaited(PlayerSnapshotCache.instance.remove(_songBarrageBucket, diskKey));
+  }
+  _songBarrageDiskKeys.clear();
+}
 
 class _CachedSongBarrage {
   final List<DanmakuEntry> entries;

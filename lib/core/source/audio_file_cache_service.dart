@@ -17,7 +17,7 @@ import 'quality_map.dart';
 /// - 本地优先：完整缓存命中直接播放本地文件，不再脚本取链；
 /// - 边播边缓存：未完整缓存时由 `LockCachingAudioSource` 边播边落盘，
 ///   下满一次后下次自动转「本地优先」；
-/// - 容量上限（默认 1GB）+ 按最后修改时间 LRU 淘汰；
+/// - 容量上限（默认 2GB）+ 按最后修改时间 LRU 淘汰；
 /// - 仅「换源脚本模式 + disk 策略 + 脚本源在线歌曲」生效，
 ///   内置酷狗源 / WebDAV / 本地曲不做字节缓存。
 class AudioFileCacheService extends ChangeNotifier {
@@ -34,8 +34,8 @@ class AudioFileCacheService extends ChangeNotifier {
   /// 实际音质标签的持久化文件名（与音频文件同目录，索引 / 容量统计需忽略它）。
   static const String _qualityIndexName = '_quality_index.json';
 
-  /// 默认上限 1GB。
-  static const int kDefaultMaxBytes = 1024 * 1024 * 1024;
+  /// 默认上限 2GB。
+  static const int kDefaultMaxBytes = 2 * 1024 * 1024 * 1024;
 
   /// 可选上限档位（设置页下拉）。
   static const List<int> maxBytesOptions = [

@@ -319,7 +319,8 @@ class AppTheme {
         labelBehavior: labelBehavior,
         iconTheme: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return IconThemeData(color: colorScheme.onSecondaryContainer);
+            // 极简底栏（对齐网易云）：无胶囊，选中态仅用主题色高亮图标
+            return IconThemeData(color: colorScheme.primary);
           }
           return IconThemeData(color: colorScheme.onSurfaceVariant);
         }),
@@ -328,7 +329,7 @@ class AppTheme {
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return _buildTextStyle(
-              colorScheme.onSecondaryContainer,
+              colorScheme.primary,
               12,
               FontWeight.w600,
               fontFamily: fontFamily,
@@ -353,11 +354,11 @@ class AppTheme {
         // 「底部导航栏文字」三档显式传 labelType（见其 _buildRailLayout），
         // 主题值永远被覆盖。
         selectedIconTheme: IconThemeData(
-          color: colorScheme.onSecondaryContainer,
+          color: colorScheme.primary,
         ),
         unselectedIconTheme: IconThemeData(color: colorScheme.onSurfaceVariant),
         selectedLabelTextStyle: _buildTextStyle(
-          colorScheme.onSecondaryContainer,
+          colorScheme.primary,
           12,
           FontWeight.w600,
           fontFamily: fontFamily,

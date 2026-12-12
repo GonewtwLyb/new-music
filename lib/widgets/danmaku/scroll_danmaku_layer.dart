@@ -353,14 +353,19 @@ class _ScrollDanmakuLayerState extends State<ScrollDanmakuLayer> {
       builder: (context, constraints) {
         _lastSize = constraints.biggest;
         _ensureLanes(_lastSize.height);
-        return ClipRect(
-          child: CustomPaint(
-            painter: _ScrollDanmakuPainter(
-              items: _items,
-              frame: _frame,
-              lineHeight: _lineHeight,
+        // 性能关键：弹幕每 16ms 通过 _frame 通知器 markNeedsPaint 一次。若没有
+        // RepaintBoundary，脏区会一路冒泡到最近的祖先边界，导致封面/频谱/歌词
+        // 整页跟着每帧重绘 → 严重掉帧、滚动卡顿。这里把重绘限制在弹幕层内。
+        return RepaintBoundary(
+          child: ClipRect(
+            child: CustomPaint(
+              painter: _ScrollDanmakuPainter(
+                items: _items,
+                frame: _frame,
+                lineHeight: _lineHeight,
+              ),
+              size: _lastSize,
             ),
-            size: _lastSize,
           ),
         );
       },

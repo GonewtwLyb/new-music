@@ -19,7 +19,9 @@ import 'dart:async' show Zone;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/rendering.dart' show RenderOffstage, RenderParagraph;
+import 'package:flutter/rendering.dart'
+    show RenderBox, RenderFittedBox, RenderOffstage, RenderParagraph,
+        RenderTransform;
 import 'package:flutter/scheduler.dart'
     show SchedulerBinding, SchedulerPhase;
 import 'package:flutter_test/flutter_test.dart';
@@ -119,6 +121,21 @@ final Finder _capsuleVisual = find.descendant(
   ),
 );
 
+/// 常驻条**可见胶囊本体**（stadium ClipRRect，半径 `kMorphResidentBarRadius`），
+/// 不含两侧悬浮留白与距底栏留白。
+///
+/// 浮层 p→0 端点登记的就是这个胶囊本体（见 MiniPlayer 的
+/// `_scheduleRegisterResidentRect`）。交棒回常驻条时应量它、而不是含留白的整条
+/// render box（否则差出左右各 8 = 16px，被误判成交棒跳变）。
+final Finder _residentBody = find.descendant(
+  of: find.byType(MiniPlayer),
+  matching: find.byWidgetPredicate(
+    (Widget w) =>
+        w is ClipRRect &&
+        w.borderRadius == BorderRadius.circular(kMorphResidentBarRadius),
+  ),
+);
+
 /// 浮层那根条的**外框**（最外层 ClipRRect；内层还有封面圆角层）。
 final Finder _overlayBarBox = find
     .descendant(
@@ -157,6 +174,7 @@ class _Frame {
     required this.tag,
     required this.p,
     required this.residentRect,
+    required this.residentBodyRect,
     required this.capsuleRect,
     required this.overlayRect,
     required this.residentStandDown,
@@ -168,6 +186,10 @@ class _Frame {
 
   /// 常驻条真身 render box（不在树 / 零尺寸时 null）。
   final Rect? residentRect;
+
+  /// 常驻条**可见胶囊本体**矩形（stadium ClipRRect，不含两侧/底部悬浮留白；
+  /// 不在树 / 让位时 null）。交棒回常驻条时量它，而非含留白的整条 render box。
+  final Rect? residentBodyRect;
 
   /// 胶囊**可见本体**矩形（不在树 / 零尺寸 / 让位时 null）。
   final Rect? capsuleRect;
@@ -229,6 +251,7 @@ _Frame _record(WidgetTester tester, String tag) {
     tag: tag,
     p: p,
     residentRect: _rectOf(tester, find.byType(MiniPlayer)),
+    residentBodyRect: _rectOf(tester, _residentBody),
     capsuleRect: _rectOf(tester, _capsuleVisual),
     overlayRect: overlayOn ? _rectOf(tester, _overlayBarBox) : null,
     residentStandDown: _standsDown(find.byType(MiniPlayer)),
@@ -367,6 +390,7 @@ class _BodyContent {
     this.progress,
     this.progressBoxRect,
     this.coverRect,
+    this.coverBoxRect,
     this.coverSizeParam,
     this.titleRect,
     this.artistRect,
@@ -386,6 +410,16 @@ class _BodyContent {
   /// 封面 `SmartArtworkImage` 实测矩形（含 FittedBox/Transform 缩放）。
   final Rect? coverRect;
 
+  /// 封面**未旋转**的布局盒（自转/降采样变换之外的稳定外接方框，逻辑尺寸恒为
+  /// 解码档：常驻条 42、胶囊与浮层 58）。
+  ///
+  /// 两端封面都是「稳定方框 → `Transform.rotate` → 位图」，[coverRect] 量到的
+  /// 是布局盒对角端点经旋转换算出的 AABB（42 方形转 ≈2.6° 时宽 43.85 / 高
+  /// 40.07），既不是视觉尺寸、也随唱片角逐帧漂移。交棒「同矩形」的本质是
+  /// **未旋转的封面盒 + 解码档**逐值相等（旋转角两端本就连续），故绝对尺寸
+  /// 断言用这个字段。
+  final Rect? coverBoxRect;
+
   /// 封面解码尺寸参数（= `SmartArtworkImage.size`，参与 `cacheWidth` 与
   /// ImageCache key 的那一档）。
   final double? coverSizeParam;
@@ -394,6 +428,28 @@ class _BodyContent {
   final Rect? artistRect;
 
   bool get drawn => coverRect != null;
+}
+
+/// 封面**未旋转**的稳定布局盒（逻辑尺寸恒为解码档，不随自转/降采样抖动）。
+///
+/// 两端封面链都是「稳定方框 → `Transform.rotate`（自转）/ `FittedBox`
+/// （58→42 降采样）→ 位图」。`tester.getRect(SmartArtworkImage)` 会把渲染盒的
+/// 对角端点一起做变换：42 方形自转 ≈2.6° 时量到 43.85×40.07（旋转 AABB，
+/// 不是视觉直径）。这里沿渲染链向上跳过这些**只改绘制变换、不改布局**的层，
+/// 取第一个稳定 `RenderBox` 的矩形。
+Rect? _coverBoxRect(Finder cover) {
+  if (cover.evaluate().isEmpty) return null;
+  RenderObject? ro = cover.evaluate().first.renderObject;
+  var passedTransform = false;
+  while (ro != null) {
+    if (ro is RenderTransform || ro is RenderFittedBox) {
+      passedTransform = true;
+    } else if (passedTransform && ro is RenderBox) {
+      return ro.localToGlobal(Offset.zero) & ro.size;
+    }
+    ro = ro.parent;
+  }
+  return null;
 }
 
 _BodyContent _measureBody(
@@ -433,6 +489,7 @@ _BodyContent _measureBody(
               as PlayerBarProgressPainter),
     progressBoxRect: r(progressPaint),
     coverRect: r(cover),
+    coverBoxRect: _coverBoxRect(cover),
     coverSizeParam: cover.evaluate().isEmpty
         ? null
         : tester.widget<SmartArtworkImage>(cover.first).size,
@@ -1138,11 +1195,11 @@ void main() {
         );
     final diff = _handoffDiff(
       frames[lastOverlayIdx].overlayRect!,
-      firstResident.residentRect!,
+      firstResident.residentBodyRect!,
     );
     debugPrint(
       '[HANDOFF-POP] 浮层末帧=${frames[lastOverlayIdx].overlayRect} '
-      '常驻条首帧=${firstResident.residentRect} 差=${diff.toStringAsFixed(2)}px',
+      '常驻条本体首帧=${firstResident.residentBodyRect} 差=${diff.toStringAsFixed(2)}px',
     );
     expect(diff <= 2.0, isTrue, reason: '交棒跳变 ${diff.toStringAsFixed(1)}px > 2px');
     expect(tester.takeException(), isNull);
@@ -1502,9 +1559,13 @@ void main() {
       for (var i = last + 1; i < residentDrawn.length; i++)
         if (residentDrawn[i]) i,
     ].first;
+    // 量**胶囊本体**（`_residentBody`：左右各内缩 8、底端上抬后的
+    // stadium ClipRRect）而不是整条 render box —— 浮层 p→0 端点登记的就是
+    // 这个本体（见 MiniPlayer 的 `_scheduleRegisterResidentRect`）。量整条会
+    // 把两侧各 8 + 底部净空算进差里（16px+），那是口径错误、不是交棒跳变。
     final double diff = _handoffDiff(
       overlayRects[last]!,
-      _rectOf(tester, find.byType(MiniPlayer))!,
+      _rectOf(tester, _residentBody)!,
     );
     debugPrint('[K1-pop] 交棒差=${diff.toStringAsFixed(2)}px '
         '（常驻条接管帧=$firstResident）');
@@ -1617,24 +1678,31 @@ void main() {
     final lastResident = pre;
     expect(lastResident.drawn, isTrue, reason: '起飞前常驻条必须已渲染');
     expect(key.currentState, isNotNull);
-    final r0 = lastResident.coverRect!;
-    final r1 = firstOverlay.coverRect!;
+    // 量**未旋转**的封面布局盒（自转层之上）：旋转 AABB 会随唱片角逐帧变化
+    // （42 方形转 ≈2.6° 时 43.85×40.07），拿它比绝对尺寸/矩形等于把自转算进
+    // 交棒差里。交棒真实护栏 = 稳定封面盒 + 解码档逐值相等（旋转角本身连续，
+    // 由 `PlayerCoverMorphBus.publishMini(rotation:)` 承担）。
+    final r0 = lastResident.coverBoxRect!;
+    final r1 = firstOverlay.coverBoxRect!;
     debugPrint(
-      '[G1-②] 常驻条末帧封面=${_fmtR(r0)} 解码档=${lastResident.coverSizeParam} | '
-      '浮层首帧封面=${_fmtR(r1)} 解码档=${firstOverlay.coverSizeParam}',
+      '[G1-②] 常驻条末帧封面盒=${_fmtR(r0)} 解码档=${lastResident.coverSizeParam} | '
+      '浮层首帧封面盒=${_fmtR(r1)} 解码档=${firstOverlay.coverSizeParam}',
     );
     // ②-1 切换瞬间封面矩形逐值不变（浮层首帧 = 常驻条末帧，≤0.5px）。
     expect((r1.left - r0.left).abs(), lessThan(0.5));
     expect((r1.top - r0.top).abs(), lessThan(0.5));
     expect((r1.width - r0.width).abs(), lessThan(0.5));
-    expect(r0.width, closeTo(44.0, 0.3));
+    // 逻辑直径恒 = 常驻条解码档 42（正圆）：浮层首帧的封面盒是 42 而非 58
+    // （58 只是位图解码档，由 FittedBox 降采样进来）。
+    expect(r0.width, closeTo(kMorphResidentCoverSize, 0.3));
+    expect(r0.width, closeTo(42.0, 0.3));
     // ②-2 解码档：浮层不与两端各占一档（旧 56 是三方独有档，每次飞行全新解码
     // → 首帧占位/淡入 = 「切换瞬间封面闪烁」）。现固定取两端最大可见档 58，
-    // 与胶囊同键（见报障③），常驻条端靠 FittedBox 降采样到 44 逐值不变。
+    // 与胶囊同键（见报障③），常驻条端靠 FittedBox 降采样到 42 逐值不变。
     expect(firstOverlay.coverSizeParam, kMorphCapsuleCoverSize);
     expect(firstOverlay.coverSizeParam, 58.0);
     expect(lastResident.coverSizeParam, kMorphResidentCoverSize);
-    expect(lastResident.coverSizeParam, 44.0);
+    expect(lastResident.coverSizeParam, 42.0);
     expect(tester.takeException(), isNull);
   });
 
@@ -1983,17 +2051,29 @@ void main() {
 
     final xs = <double>[];
     final vs = <double?>[];
+    final titleW = <double>[];
+    final rowW = <double>[];
+    final lineLeft = <double>[];
+    final rowLeft = <double>[];
+    final rowFinder = find.byKey(const ValueKey<String>('morph-bar-text'));
     await tester.tap(find.text('push'));
     for (var i = 0; i < 260; i++) {
       await tester.pump(const Duration(milliseconds: 6));
-      if (find
-          .byKey(const ValueKey<String>('morph-bar-text'))
-          .evaluate()
-          .isEmpty) {
+      if (rowFinder.evaluate().isEmpty) {
         continue;
       }
       xs.add(_titleGlyphLeft(tester, find.byType(BottomBarMorphOverlay)));
       vs.add(_overlayFormT(tester));
+      final tf = find.descendant(
+        of: find.byType(BottomBarMorphOverlay),
+        matching: find.text(_kLongTitle),
+      );
+      // 行盒宽（`longestLine` + ellipsis 截断后的实际行宽）与行容器宽。
+      titleW.add(tester.getSize(tf.first).width);
+      lineLeft.add(tester.getTopLeft(tf.first).dx);
+      final rowRect = tester.getRect(rowFinder);
+      rowW.add(rowRect.width);
+      rowLeft.add(rowRect.left);
     }
     await tester.pumpAndSettle();
     final capsuleX = _titleGlyphLeft(tester, find.byType(SecondaryMiniPlayer));
@@ -2029,21 +2109,59 @@ void main() {
         reason: '交棒末帧必须与胶囊真身同姿（旧实现靠硬切 textAlign 才凑到，'
             '现改由连续 Align 承担）');
 
-    // ② 无对齐台阶（K1 重推）：相邻帧位移不得超过「自然运动上界」——旧实现
-    //    （`textAlign` 在 t=0.5 硬切）长标题下会在中段多出一帧 5.5px 的台阶。
-    //    K1 把可见形变压进窗口开头 260ms，逐帧自然位移按 590/260 放大到
-    //    ≈2.3px（曲线最陡处），故上界从固定 1px 改为**按曲线/时长推导**的值；
-    //    允许**至多一处**超界（ellipsis 台阶，见 ③，实测 7.01px 独占最大）。
-    expect(secondMax, lessThanOrEqualTo(naturalBound + 0.5),
-        reason: '出现额外台阶：次大相邻位移 ${secondMax.toStringAsFixed(2)}px > '
-            '自然运动上界 ${(naturalBound + 0.5).toStringAsFixed(2)}px'
-            '（TextAlign 硬切回归会在这里多出一帧 5.5px 台阶）');
+    // ② 无对齐台阶（口径修正：量**对齐参数**，不量首字符屏幕 x）。
+    //    浮层的行摆位 = `Align(lerp(centerLeft → center, t))`，首行行盒左缘在
+    //    行容器内的相对位移恒为 `rel(t) = t·(容器宽 − 行宽)/2`。而
+    //    `TextOverflow.ellipsis` 的截断以**字符**为粒度：飞行中行容器收窄
+    //    （245.55 → 212.1），行宽随之跳级 3 次（每次 Δ=14.25px，t≈0.22/0.65/
+    //    0.97），把 rel 在同一帧多带出 `t·Δ/2 ≈ 1.6 / 4.7 / 6.9px`——那是截断
+    //    粒度（③ 的已知残留），不是对齐运动。直接量首字符 x 会把这两者混在
+    //    一起，误判成「TextAlign 硬切」。
+    //    这里按上式**反解对齐参数** t̂ = 2·rel/(容器宽 − 行宽)：行宽跳变在公式
+    //    里相消，只剩对齐自身的运动。判据：
+    //      a) t̂ 逐帧等于可见进度 formT（硬切回归会在中段差出 0.5 ≈ 15px 摆位）；
+    //      b) 逐帧增量不超过曲线自然增量（= 曲线最大斜率 × 6ms / 260ms）。
+    var usableFrames = 0;
+    var maxDtHat = 0.0;
+    var maxTErr = 0.0;
+    double? prevTHat;
+    for (var i = 0; i < xs.length; i++) {
+      final double? t = vs[i];
+      final double slack = rowW[i] - titleW[i];
+      if (t == null || slack <= 1.0) continue;
+      usableFrames++;
+      final double tHat = 2 * (lineLeft[i] - rowLeft[i]) / slack;
+      if (prevTHat != null && (tHat - prevTHat).abs() > maxDtHat) {
+        maxDtHat = (tHat - prevTHat).abs();
+      }
+      prevTHat = tHat;
+      if ((tHat - t).abs() > maxTErr) maxTErr = (tHat - t).abs();
+    }
+    final double naturalBoundT = curveSlope * 6 / 260.0;
+    debugPrint(
+      '[G1-残留3] 反解对齐参数 t̂：可解帧=$usableFrames/${xs.length} '
+      '与可见进度最大偏差=${maxTErr.toStringAsFixed(4)} '
+      '最大逐帧增量=${maxDtHat.toStringAsFixed(3)}'
+      '（曲线自然增量 ${naturalBoundT.toStringAsFixed(3)}）',
+    );
+    // 行盒必须收缩到行宽（`longestLine`），否则连续 Align 没有摆位余量、
+    // 摆位权又回到离散 `textAlign`（那正是本条用例要防的回归）。
+    expect(usableFrames, greaterThanOrEqualTo(xs.length - 3),
+        reason: '行盒没有收缩到行宽（可解帧 $usableFrames/${xs.length}）：'
+            '连续 Align 已失去摆位余量，textAlign 硬切回归会在此处重新出现');
+    expect(maxTErr, lessThan(0.02),
+        reason: '对齐参数与可见形变进度不一致（最大偏差 '
+            '${maxTErr.toStringAsFixed(3)}）：出现非连续的 TextAlign 台阶');
+    expect(maxDtHat, lessThanOrEqualTo(naturalBoundT + 0.02),
+        reason: '对齐参数单帧跳变 ${maxDtHat.toStringAsFixed(3)} > 曲线自然增量 '
+            '${naturalBoundT.toStringAsFixed(3)}（TextAlign 硬切回归会在这里'
+            '一帧内从 0 跳到 1）');
 
     // ③ 已知残留（成因与 ② 不同，别混为一谈）：`TextOverflow.ellipsis` 截断
-    //    以**字符**为粒度，行宽在末尾随盒宽跳一级（实测 Δ行宽 14.25px），
-    //    对齐插值把它放大成 t·Δ/2 ≈ 7px 的末段位移。它是 ellipsis 的固有权
-    //    重（旧实现同样有 7.19px），本次只钉上界防劣化，如实记录不假装已消除。
-    //    （K1 后它落在可见进度 ≈0.96 处，仍是**单帧**一次跳变，量级未变。）
+    //    以**字符**为粒度，行宽随容器收窄跳级（实测 Δ行宽 14.25px，飞行中 3 次），
+    //    对齐插值把它放大成 t·Δ/2 的位移，首字符原始相邻位移实测 3.11 / 4.97 /
+    //    6.91px（t≈0.22/0.65/0.97，含同帧自然运动）。它是 ellipsis 的固有权重
+    //    （旧实现同样在 7px 量级），本次只钉上界防劣化，如实记录不假装已消除。
     expect(maxStep, lessThan(8.0),
         reason: '末段截断边界位移上界（实测 ${maxStep.toStringAsFixed(2)}px，旧实现 7.19px）');
     expect(vs.first, 0.0, reason: '起飞首帧可见形变进度必须精确贴 0（交棒无痕）');

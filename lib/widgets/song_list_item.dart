@@ -9,6 +9,7 @@ import '../core/build_flags.dart';
 import '../core/platform_capabilities.dart' show isWindowsDesktop;
 import '../core/remote/tv_menu_key_shortcuts.dart';
 import '../core/services/lyrico_editor.dart';
+import '../core/source/audio_file_cache_service.dart';
 import '../core/utils/app_haptics.dart';
 import '../core/services/song_download_service.dart';
 import '../core/utils/app_toast.dart';
@@ -79,9 +80,6 @@ enum SongTrailingActions {
 }
 
 class SongListItem extends StatelessWidget {
-  /// 更多菜单宫格每行的列数（与播放页右上角菜单宫格同款四列布局）。
-  static const int _menuGridColumns = 4;
-
   /// 可选扩展：歌曲更多菜单的额外条目（默认关闭，由宿主注入）。
   /// 返回的 Widget 追加在菜单底部（收纳宫格之后）。
   static List<Widget> Function(BuildContext context, Song song)?
@@ -338,219 +336,193 @@ class SongListItem extends StatelessWidget {
             song.albumAudioId != null && song.albumAudioId!.isNotEmpty;
         final isLocalWithFile = !song.isOnline && song.localPath != null;
 
-        // 宫格分组（每组一行、最多四格，参照播放页右上角菜单的收纳方式）：
-        // 一行动作主入口、二行内容与社区、三行本地与其他低频操作。
-        final groups = <List<Widget>>[
-          <Widget>[
-            // 收藏 / 取消收藏：详情面板内实时状态。搜索结果的收藏入口即在此
-            // （列表行不再放独立收藏按钮），其他场景作为附加操作也无害。
-            // 不 pop 弹层：点完原地变成「取消收藏」，与收纳前的 ListTile 同款。
-            Consumer2<FavoritesProvider, LocalFavoritesProvider>(
-              builder: (ctx2, favorites, localFavorites, _) {
-                final favorited = forceFavorited
-                    ? true
-                    : (song.isOnline
-                        ? favorites.isFavorite(song.id)
-                        : localFavorites.isFavorite(song.id));
-                return MenuActionCell(
-                  icon: favorited
-                      ? Icons.favorite
-                      : Icons.favorite_border,
-                  label: favorited ? '取消收藏' : '收藏',
-                  active: favorited,
-                  onTap: () => song.isOnline
-                      ? favorites.toggleFavorite(song)
-                      : localFavorites.toggleFavorite(song.id),
+        // 网易云风格竖排列表：图标 + 文字（右侧可选说明值），逐行排列。
+        // 门控条件与收纳前逐条一致；歌手/专辑行右侧展示对应名称。
+        final resolvedArtist = _resolveMatchedSong(song).artist;
+        final resolvedAlbum = _resolveMatchedSong(song).album;
+        final rows = <Widget>[
+          // 收藏 / 取消收藏：详情面板内实时状态，点完原地切换文案，不关闭弹层。
+          Consumer2<FavoritesProvider, LocalFavoritesProvider>(
+            builder: (ctx2, favorites, localFavorites, _) {
+              final favorited = forceFavorited
+                  ? true
+                  : (song.isOnline
+                      ? favorites.isFavorite(song.id)
+                      : localFavorites.isFavorite(song.id));
+              return MenuActionRow(
+                icon: favorited ? Icons.favorite : Icons.favorite_border,
+                label: favorited ? '取消收藏' : '收藏',
+                active: favorited,
+                onTap: () => song.isOnline
+                    ? favorites.toggleFavorite(song)
+                    : localFavorites.toggleFavorite(song.id),
+              );
+            },
+          ),
+          MenuActionRow(
+            icon: Icons.queue_play_next,
+            label: '下一首播放',
+            onTap: () {
+              if (playNextStarted) return;
+              playNextStarted = true;
+              _playNextWithFlight(ctx, context, shrinkController);
+            },
+          ),
+          if (song.isOnline)
+            MenuActionRow(
+              icon: Icons.playlist_add,
+              label: '添加到歌单',
+              onTap: () {
+                Navigator.pop(ctx);
+                showAddToPlaylistDialog(context, song);
+              },
+            ),
+          if (song.isOnline)
+            MenuActionRow(
+              icon: Icons.download_outlined,
+              label: '下载',
+              onTap: () {
+                Navigator.pop(ctx);
+                _downloadSong();
+              },
+            ),
+          // 内容黑名单（在线歌曲）：「不感兴趣 / 取消不感兴趣」。
+          // 状态来自 BlacklistProvider，未拉满时按未加入处理并先全量拉取，
+          // 重复标记交由「先查后加」拦截（与 EchoMusic 一致）。
+          if (song.isOnline)
+            Consumer<BlacklistProvider>(
+              builder: (ctx2, blacklist, _) {
+                final present =
+                    blacklist.statusFor('song', song.id.toLowerCase()) ==
+                        BlacklistStatus.present;
+                return MenuActionRow(
+                  icon: present
+                      ? Icons.thumb_up_off_alt
+                      : Icons.thumb_down_off_alt,
+                  label: present ? '取消不感兴趣' : '不感兴趣',
+                  active: present,
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    if (present) {
+                      _unmarkSongBlacklist(context);
+                    } else {
+                      _markSongBlacklist(context);
+                    }
+                  },
                 );
               },
             ),
-            MenuActionCell(
-              icon: Icons.playlist_add,
-              label: '下一首播放',
-              active: false,
-              onTap: () {
-                if (playNextStarted) return;
-                playNextStarted = true;
-                _playNextWithFlight(ctx, context, shrinkController);
-              },
-            ),
-            if (song.isOnline)
-              MenuActionCell(
-                // 与紧邻的「下一首播放」(playlist_add) 区分图标，避免同图标相邻
-                icon: Icons.add_to_queue_outlined,
-                label: '添加到歌单',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showAddToPlaylistDialog(context, song);
-                },
-              ),
-            if (song.isOnline)
-              MenuActionCell(
-                icon: Icons.download_outlined,
-                label: '下载',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _downloadSong();
-                },
-              ),
-            // 内容黑名单（在线歌曲）：「不感兴趣 / 取消不感兴趣」。黑名单内容
-            // 不会出现在猜你喜欢、每日推荐等推荐场景中（由酷狗服务端排除）。
-            // 状态来自 BlacklistProvider，未拉满时按未加入处理并先全量拉取，
-            // 重复标记交由「先查后加」拦截（与 EchoMusic 一致）。
-            if (song.isOnline)
-              Consumer<BlacklistProvider>(
-                builder: (ctx2, blacklist, _) {
-                  final present =
-                      blacklist.statusFor('song', song.id.toLowerCase()) ==
-                          BlacklistStatus.present;
-                  return MenuActionCell(
-                    icon: present
-                        ? Icons.thumb_up_off_alt
-                        : Icons.thumb_down_off_alt,
-                    label: present ? '取消不感兴趣' : '不感兴趣',
-                    active: present,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      if (present) {
-                        _unmarkSongBlacklist(context);
-                      } else {
-                        _markSongBlacklist(context);
-                      }
-                    },
-                  );
-                },
-              ),
-          ],
-          <Widget>[
-            if (song.isOnline)
-              MenuActionCell(
-                icon: Icons.music_video_outlined,
-                label: 'MV',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  Navigator.of(
-                    context,
-                    rootNavigator: true).push(
-                    MaterialPageRoute(builder: (_) => MvPlayerPage(song: song)),
-                  );
-                },
-              ),
-            // 在线歌曲恒提供；本地歌曲由「关闭本地音乐评论区」开关决定
-            if (hasComments)
-              MenuActionCell(
-                icon: Icons.comment_outlined,
-                label: '评论',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showSongCommentsSheet(context, song);
-                },
-              ),
-            // 成绩单依赖 album_audio_id（本地歌曲缺席该字段时隐藏入口）
-            if (hasAudioId)
-              MenuActionCell(
-                icon: Icons.leaderboard_outlined,
-                label: '成绩单',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showSongRankingSheet(context, song);
-                },
-              ),
-            // 曲谱同样依赖 album_audio_id（/sheet/song 查询键）
-            if (hasAudioId)
-              MenuActionCell(
-                icon: Icons.library_music_outlined,
-                label: '曲谱',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showSongSheetSheet(context, song);
-                },
-              ),
-          ],
-          // 跳转组：查看歌手 / 查看专辑（多歌手处理同播放页口径，见 _viewArtist）
-          <Widget>[
-            MenuActionCell(
-              icon: Icons.person_outline,
-              label: '查看歌手',
-              active: false,
+          if (song.isOnline)
+            MenuActionRow(
+              icon: Icons.music_video_outlined,
+              label: 'MV',
               onTap: () {
                 Navigator.pop(ctx);
-                _viewArtist(context);
+                Navigator.of(context, rootNavigator: true).push(
+                  MaterialPageRoute(builder: (_) => MvPlayerPage(song: song)),
+                );
               },
             ),
-            MenuActionCell(
-              icon: Icons.album_outlined,
-              label: '查看专辑',
-              active: false,
+          // 评论：在线歌曲恒提供；本地歌曲由「关闭本地音乐评论区」开关决定
+          if (hasComments)
+            MenuActionRow(
+              icon: Icons.comment_outlined,
+              label: '评论',
               onTap: () {
                 Navigator.pop(ctx);
-                _viewAlbum(context);
+                showSongCommentsSheet(context, song);
               },
             ),
-          ],
-          <Widget>[
-            // 复制歌名与歌手：仅手机与桌面端展示（TV 端无剪贴板粘贴场景）
-            if (!kTvBuild)
-              MenuActionCell(
-                icon: Icons.copy_outlined,
-                label: '复制',
-                active: false,
-                onTap: () async {
-                  AppHaptics.click(HapticCategory.listItem);
-                  final text = formatSongCopyText(song);
-                  Navigator.pop(ctx);
-                  await Clipboard.setData(ClipboardData(text: text));
-                  showToast('已复制: $text');
-                },
-              ),
-            // 本地音乐（有本地文件路径）：提供 Lyrico 外部编辑入口（公开功能）
-            if (isLocalWithFile)
-              MenuActionCell(
-                icon: Icons.edit_outlined,
-                label: '编辑信息',
-                active: false,
-                onTap: () async {
-                  Navigator.pop(ctx);
-                  final r = await LyricoEditor.launchLyricoEdit(song.localPath!);
-                  if (!r.installed) {
-                    showToast('未安装 Lyrico，请先安装后再编辑', long: true);
-                  } else if (!r.launched) {
-                    showToast('无法打开 Lyrico 编辑', long: true);
-                  }
-                },
-              ),
-            // 本地音乐（有本地文件路径）/ 云盘歌曲：匹配在线歌曲，
-            // 补充封面兜底/歌词精确检索/评论区
-            if (isLocalWithFile || song.isCloud)
-              MenuActionCell(
-                icon: Icons.manage_search,
-                label: '匹配在线',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showSongMatchSheet(context, song);
-                },
-              ),
-            // 伴奏匹配同样依赖 album_audio_id（与看成绩单同门控）；
-            // 伴唱功能总开关关闭时连入口一起隐藏。
-            if (hasAudioId && SettingsRepository.accompanyFeatureEnabled.value)
-              MenuActionCell(
-                icon: Icons.mic_none,
-                label: '获取伴奏',
-                active: false,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  showSongAccompanySheet(context, song);
-                },
-              ),
-          ],
+          // 成绩单依赖 album_audio_id（本地歌曲缺席该字段时隐藏入口）
+          if (hasAudioId)
+            MenuActionRow(
+              icon: Icons.leaderboard_outlined,
+              label: '成绩单',
+              onTap: () {
+                Navigator.pop(ctx);
+                showSongRankingSheet(context, song);
+              },
+            ),
+          // 曲谱同样依赖 album_audio_id（/sheet/song 查询键）
+          if (hasAudioId)
+            MenuActionRow(
+              icon: Icons.library_music_outlined,
+              label: '曲谱',
+              onTap: () {
+                Navigator.pop(ctx);
+                showSongSheetSheet(context, song);
+              },
+            ),
+          // 跳转：查看歌手 / 查看专辑（右侧展示名称，多歌手处理同播放页口径）
+          MenuActionRow(
+            icon: Icons.person_outline,
+            label: '查看歌手',
+            trailing: isUnknownArtist(resolvedArtist) ? null : resolvedArtist,
+            onTap: () {
+              Navigator.pop(ctx);
+              _viewArtist(context);
+            },
+          ),
+          MenuActionRow(
+            icon: Icons.album_outlined,
+            label: '查看专辑',
+            trailing: resolvedAlbum.isNotEmpty ? resolvedAlbum : null,
+            onTap: () {
+              Navigator.pop(ctx);
+              _viewAlbum(context);
+            },
+          ),
+          // 复制歌名与歌手：仅手机与桌面端展示（TV 端无剪贴板粘贴场景）
+          if (!kTvBuild)
+            MenuActionRow(
+              icon: Icons.copy_outlined,
+              label: '复制',
+              onTap: () async {
+                AppHaptics.click(HapticCategory.listItem);
+                final text = formatSongCopyText(song);
+                Navigator.pop(ctx);
+                await Clipboard.setData(ClipboardData(text: text));
+                showToast('已复制: $text');
+              },
+            ),
+          // 本地音乐（有本地文件路径）：提供 Lyrico 外部编辑入口（公开功能）
+          if (isLocalWithFile)
+            MenuActionRow(
+              icon: Icons.edit_outlined,
+              label: '编辑信息',
+              onTap: () async {
+                Navigator.pop(ctx);
+                final r = await LyricoEditor.launchLyricoEdit(song.localPath!);
+                if (!r.installed) {
+                  showToast('未安装 Lyrico，请先安装后再编辑', long: true);
+                } else if (!r.launched) {
+                  showToast('无法打开 Lyrico 编辑', long: true);
+                }
+              },
+            ),
+          // 本地音乐（有本地文件路径）/ 云盘歌曲：匹配在线歌曲，
+          // 补充封面兜底/歌词精确检索/评论区
+          if (isLocalWithFile || song.isCloud)
+            MenuActionRow(
+              icon: Icons.manage_search,
+              label: '匹配在线',
+              onTap: () {
+                Navigator.pop(ctx);
+                showSongMatchSheet(context, song);
+              },
+            ),
+          // 伴奏匹配同样依赖 album_audio_id（与看成绩单同门控）；
+          // 伴唱功能总开关关闭时连入口一起隐藏。
+          if (hasAudioId && SettingsRepository.accompanyFeatureEnabled.value)
+            MenuActionRow(
+              icon: Icons.mic_none,
+              label: '获取伴奏',
+              onTap: () {
+                Navigator.pop(ctx);
+                showSongAccompanySheet(context, song);
+              },
+            ),
         ];
-        final rows = groups.where((group) => group.isNotEmpty).toList();
         return SafeArea(
           child: SingleChildScrollView(
             child: Column(
@@ -563,50 +535,16 @@ class SongListItem extends StatelessWidget {
                   infoFetcher: _menuInfoFetcher(context),
                 ),
                 const Divider(height: 1),
-                if (rows.isNotEmpty)
-                  Container(
-                    margin: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 4,
+                // 网易云风格竖排列表：逐行渲染，行间细分隔线
+                for (var i = 0; i < rows.length; i++) ...[
+                  if (i > 0)
+                    Container(
+                      height: 1,
+                      margin: const EdgeInsets.symmetric(horizontal: 20),
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.5),
                     ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.surfaceContainerHighest.withValues(
-                        alpha: 0.5,
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Column(
-                      children: [
-                        for (var i = 0; i < rows.length; i++) ...[
-                          // 行分割线（与容器左右内边距对齐），首行之前不放
-                          if (i > 0)
-                            Container(
-                              height: 1,
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                              color: colorScheme.outlineVariant.withValues(
-                                alpha: 0.5,
-                              ),
-                            ),
-                          Row(
-                            children: [
-                              ...rows[i],
-                              // 不足四格用空位补齐，保证各行列宽一致
-                              for (
-                                var j = rows[i].length;
-                                j < _menuGridColumns;
-                                j++
-                              )
-                                const Expanded(child: SizedBox()),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
+                  rows[i],
+                ],
                 // 可选扩展：宿主注入的额外菜单条目（默认无）
                 ...?SongListItem.extraMenuTilesBuilder?.call(ctx, song),
               ],
@@ -818,6 +756,24 @@ class SongListItem extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
+                  // 已缓存/可离线标识：换源脚本歌曲完整落盘后显示离线条。
+                  if (song.isOnline)
+                    ListenableBuilder(
+                      listenable: AudioFileCacheService.instance,
+                      builder: (context, _) {
+                        if (!AudioFileCacheService.instance.isCached(song)) {
+                          return const SizedBox.shrink();
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Icon(
+                            Icons.offline_pin_rounded,
+                            size: 15,
+                            color: colorScheme.tertiary,
+                          ),
+                        );
+                      },
+                    ),
                   if (isCurrentSong)
                     Padding(
                       padding: const EdgeInsets.only(right: 2),

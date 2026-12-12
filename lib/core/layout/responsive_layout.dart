@@ -14,7 +14,6 @@ import 'tv_nav_focus_bridge.dart';
 
 import '../utils/app_haptics.dart';
 import '../../providers/device_provider.dart';
-import '../../providers/theme_provider.dart';
 
 enum ScreenType { compact, medium, expanded }
 
@@ -473,6 +472,13 @@ class ResponsiveScaffold extends StatefulWidget {
   /// 横屏 rail / TV 构建不参与（见 [_ResponsiveScaffoldState._scrollCollapseActive]）。
   final bool scrollCollapseEnabled;
 
+  /// 「只显示文字（隐藏图标）」底栏（设置项，默认 false）。
+  ///
+  /// 为 true 时竖屏底栏改用轻量纯文字条（无图标、选中用主题色），高度见
+  /// [BottomChromeDimens.navBarTextOnlyHeight]；只在竖屏 compact 底栏生效，
+  /// 横屏 rail / TV 构建不参与。
+  final bool navTextOnly;
+
   /// 横屏车机侧边面板专用：rail/compact 的形态判定改用整屏宽度而非本容器宽度。
   ///
   /// 侧边面板会把主界面压窄；若压到 600dp 以下，横屏本该用的 NavigationRail
@@ -505,6 +511,7 @@ class ResponsiveScaffold extends StatefulWidget {
     this.hideNavigation = false,
     this.hideRailNavigation,
     this.scrollCollapseEnabled = false,
+    this.navTextOnly = false,
     this.useFullWidthForBreakpoint = false,
     this.reserveBottomInRail = false,
   });
@@ -626,6 +633,7 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   Widget? _cachedNavBar;
   int? _cachedNavSelectedIndex;
   double? _cachedNavBarHeight;
+  bool? _cachedNavTextOnly;
   List<NavigationDestination>? _cachedNavDestinations;
 
   /// 实际呈现在屏幕上的底栏收起进度（转场收起 ∨ 滚动跟手收起，逐帧取大）。
@@ -1062,15 +1070,14 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     // labelBehavior 由主题设置控制（NavigationBarThemeData.labelBehavior，
     // 跟随设置页「底部导航栏文字」三档切换）。
     final labelBehavior = Theme.of(context).navigationBarTheme.labelBehavior;
-    // 底栏槽位总高 = 显式 height + NavigationBar 内部 SafeArea 自己补的底部
-    // padding（见 flutter/material/navigation_bar.dart 的 build：Material →
-    // SafeArea → SizedBox(height: effectiveHeight)）。`Scaffold` 给
-    // bottomNavigationBar 的 MediaQuery 是 `removeBottomPadding: false`，
-    // 所以这里读到的就是它实际会补的那一段。
-    final double barHeight = labelBehavior ==
-            NavigationDestinationLabelBehavior.alwaysHide
-        ? BottomChromeDimens.navBarIconOnlyHeight
-        : BottomChromeDimens.navBarWithLabelHeight;
+    // 「只显示文字（隐藏图标）」模式下改用纯文字条，高度单独一档；
+    // 其余仍按文字显示三档决定高度（仅图标 44 / 带文字 64）。
+    final bool textOnly = widget.navTextOnly;
+    final double barHeight = textOnly
+        ? BottomChromeDimens.navBarTextOnlyHeight
+        : (labelBehavior == NavigationDestinationLabelBehavior.alwaysHide
+              ? BottomChromeDimens.navBarIconOnlyHeight
+              : BottomChromeDimens.navBarWithLabelHeight);
     final double slotHeight = barHeight + MediaQuery.paddingOf(context).bottom;
     // 跟手换算的分母：只允许写字段，不 setState（本方法本就逐帧重建，
     // 槽位高在此处即刻可用）。
@@ -1144,46 +1151,106 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   /// TV 构建不缓存：导航项每帧都要向 [TvNavFocusBridge] 重新登记焦点节点
   /// （见 [_tvWrapNavItem]），跳过登记会让方向键移交失效。
   Widget _buildCachedNavBar(double barHeight) {
+    final bool textOnly = widget.navTextOnly;
     final bool cacheable = !kTvBuild && widget.scrollCollapseEnabled;
     if (cacheable &&
         _cachedNavBar != null &&
         _cachedNavSelectedIndex == widget.selectedIndex &&
         _cachedNavBarHeight == barHeight &&
+        _cachedNavTextOnly == textOnly &&
         identical(_cachedNavDestinations, widget.destinations)) {
       return _cachedNavBar!;
     }
-    final Widget built = NavigationBar(
-      // 仅图标（alwaysHide）时高度减半紧凑显示（44）；
-      // 显示文字（始终显示/仅当前页）时用 64 紧凑高度，
-      // 比默认 80 更矮但仍能容纳 icon + label。
-      height: barHeight,
-      selectedIndex: widget.selectedIndex,
-      onDestinationSelected: _handleDestinationSelected,
-      // 每个 tab 的图标外包自定义胶囊（选中时显示，点击/切换后
-      // 胶囊水平超出回弹，图标不动）
-      destinations: [
-        for (int i = 0; i < widget.destinations.length; i++)
-          _tvWrapNavItem(
-            index: i,
-            child: NavigationDestination(
-              // 正常构建原样返回 _CapsuleBounce。
-              icon: _CapsuleBounce(
-                key: _bounceKeys[i],
-                selected: widget.selectedIndex == i,
-                child: widget.destinations[i].icon,
-              ),
-              label: widget.destinations[i].label,
-            ),
-          ),
-      ],
-    );
+    final Widget built = textOnly
+        ? _buildTextOnlyBar(barHeight)
+        : NavigationBar(
+            // 仅图标（alwaysHide）时高度减半紧凑显示（44）；
+            // 显示文字（始终显示/仅当前页）时用 64 紧凑高度，
+            // 比默认 80 更矮但仍能容纳 icon + label。
+            height: barHeight,
+            selectedIndex: widget.selectedIndex,
+            onDestinationSelected: _handleDestinationSelected,
+            // 每个 tab 的图标外包自定义胶囊（选中时显示，点击/切换后
+            // 胶囊水平超出回弹，图标不动）
+            destinations: [
+              for (int i = 0; i < widget.destinations.length; i++)
+                _tvWrapNavItem(
+                  index: i,
+                  child: NavigationDestination(
+                    // 正常构建原样返回 _CapsuleBounce。
+                    icon: _CapsuleBounce(
+                      key: _bounceKeys[i],
+                      selected: widget.selectedIndex == i,
+                      child: widget.destinations[i].icon,
+                    ),
+                    label: widget.destinations[i].label,
+                  ),
+                ),
+            ],
+          );
     if (cacheable) {
       _cachedNavBar = built;
       _cachedNavSelectedIndex = widget.selectedIndex;
       _cachedNavBarHeight = barHeight;
+      _cachedNavTextOnly = textOnly;
       _cachedNavDestinations = widget.destinations;
     }
     return built;
+  }
+
+  /// 「只显示文字（隐藏图标）」底栏：等宽文字项，选中用主题色、未选用次要色。
+  ///
+  /// Flutter 的 [NavigationBar] 强依赖图标槽位，无法直接隐藏图标，故此处用
+  /// 轻量 Row + InkWell 自绘。底部按系统手势条净空补一段同色背景，使底栏
+  /// 背景与 [BottomChromeSlot] 的槽位高（barHeight + padding.bottom）对齐，
+  /// 不会在图标区下方露出底色。destinations 的 label 是 String，可直接复用。
+  Widget _buildTextOnlyBar(double barHeight) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final navTheme = theme.navigationBarTheme;
+    final Color background = navTheme.backgroundColor ?? cs.surfaceContainer;
+    final double bottomInset = MediaQuery.paddingOf(context).bottom;
+    final TextStyle baseStyle = (theme.textTheme.labelLarge ??
+            const TextStyle(fontSize: 14))
+        .copyWith(overflow: TextOverflow.ellipsis);
+    return Material(
+      color: background,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: SizedBox(
+          height: barHeight,
+          child: Row(
+            children: [
+              for (int i = 0; i < widget.destinations.length; i++)
+                Expanded(
+                  child: InkWell(
+                    onTap: () => _handleDestinationSelected(i),
+                    child: Center(
+                      child: AnimatedDefaultTextStyle(
+                        duration: const Duration(milliseconds: 200),
+                        style: widget.selectedIndex == i
+                            ? baseStyle.copyWith(
+                                color: cs.primary,
+                                fontWeight: FontWeight.w600,
+                              )
+                            : baseStyle.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              ),
+                        child: Text(
+                          widget.destinations[i].label,
+                          maxLines: 1,
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// 把 body 的底部安全区 inset 按底栏收起进度补回去（见调用点说明）。
@@ -1582,42 +1649,11 @@ class _CapsuleBounceState extends State<_CapsuleBounce>
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    // 背景图模式下隐藏胶囊（与原生覆写行为一致）
-    final useBackgroundImage =
-        context.watch<ThemeProvider>().useBackgroundImage;
-    final showCapsule = widget.selected && !useBackgroundImage;
-
-    // 胶囊尺寸与 M3 NavigationIndicator 一致（64×32）
-    return SizedBox(
-      width: BottomChromeDimens.navCapsuleWidth,
-      height: 32,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          // 胶囊背景：点击后水平超出回弹（scaleX spring 动画仅作用于此层）
-          AnimatedBuilder(
-            animation: _controller,
-            builder: (context, child) => Transform.scale(
-              scaleX: _controller.value,
-              alignment: Alignment.center,
-              child: Container(
-                width: BottomChromeDimens.navCapsuleWidth,
-                height: 32,
-                decoration: showCapsule
-                    ? ShapeDecoration(
-                        color: colorScheme.secondaryContainer,
-                        shape: const StadiumBorder(),
-                      )
-                    : null,
-              ),
-            ),
-          ),
-          // 图标：保持不动
-          widget.child,
-        ],
-      ),
-    );
+    // 极简底栏（对齐网易云）：移除 MD3 选中胶囊背景，选中态仅靠主题色高亮
+    // 图标+文字（见 app_theme 的 navigationBarTheme.iconTheme / labelTextStyle）。
+    // 保留本 State 只为让 _handleDestinationSelected 仍可调用 playBounce()，
+    // 但已无可见胶囊，回弹动画不再有任何视觉副作用。
+    return widget.child;
   }
 }
 

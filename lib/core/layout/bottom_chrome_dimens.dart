@@ -23,7 +23,11 @@ class BottomChromeDimens {
   /// 三者必须同值——否则解码尺寸与实际显示盒子不一致会重新采样发糊。
   /// 同时是封面形变（`CoverGeometryProbe` 上报给 `PlayerCoverMorphBus`）的
   /// 起飞矩形大小，即播放页封面形变的起点几何。
-  static const double miniPlayerCoverSize = 44.0;
+  ///
+  /// NetEase 迷你条口径下封面是**正圆**（裁切半径 = 本值 / 2），并与胶囊高度
+  /// 联动：`bottom_bar_morph_overlay.dart` 的 `kMorphResidentBarHeight`
+  /// = 进度 2 + 行上下各 6 + 本值 42 = 56，改这个值必须同步核那两个常量。
+  static const double miniPlayerCoverSize = 42.0;
 
   /// 二级悬浮播放器的圆盘直径（dp，同时是收起态圆盘的边长与展开态胶囊的高度）。
   ///
@@ -65,6 +69,12 @@ class BottomChromeDimens {
   /// 同样是从默认 80 压下来的紧凑档：比 [navBarIconOnlyHeight] 高 20，
   /// 刚好容纳 icon + label。与 [navBarIconOnlyHeight] 一样参与底栏槽位高计算。
   static const double navBarWithLabelHeight = 64.0;
+
+  /// 底部导航栏「只显示文字（隐藏图标）」时的高度（dp）。
+  ///
+  /// 纯文字条没有图标槽位，比 [navBarWithLabelHeight] 更矮；同样参与底栏
+  /// 槽位高计算（`barHeight + MediaQuery.padding.bottom`），决定 body 可用高度。
+  static const double navBarTextOnlyHeight = 52.0;
 
   /// 导航项选中胶囊（`_CapsuleBounce`）的宽度（dp）。
   ///

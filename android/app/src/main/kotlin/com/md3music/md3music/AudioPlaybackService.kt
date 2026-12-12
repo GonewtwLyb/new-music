@@ -61,9 +61,17 @@ class AudioPlaybackService : Service() {
         // 保活通知专用频道：以最低重要度静默显示，用户可长按进入系统通知设置关闭。
         // 通知对象常驻支撑 startForeground，避免服务被系统降级（DETACH 方案已废弃）。
         private const val LEGACY_KEEPALIVE_CHANNEL_ID = "md3music_keepalive"
-        const val KEEPALIVE_CHANNEL_ID = "md3music_keepalive_v2"
+        // v2 曾以 IMPORTANCE_MIN 创建（可见）。渠道一旦创建 importance 不可改，
+        // 这里保留旧 ID 仅用于升级安装时清理，新渠道迁移到 v3。
+        private const val LEGACY_VISIBLE_KEEPALIVE_CHANNEL_ID = "md3music_keepalive_v2"
+        // 保活通知专用频道（v3）：默认不显示（IMPORTANCE_NONE = 渠道级屏蔽），
+        // 前台服务仍在运行、FGS 状态不受影响；如需可见可到系统通知设置手动开启。
+        const val KEEPALIVE_CHANNEL_ID = "md3music_keepalive_v3"
         const val KEEPALIVE_NOTIFICATION_TEXT = "前台保活增强歌曲留存，长按至系统通知设置关闭"
         const val NOTIFICATION_ID = 1002
+        // media3 媒体通知（1001）所在分组键（与其 DefaultMediaNotificationProvider 一致，
+        // 真机 dumpsys 实测为 media3_group_key）。保活通知并入该组以折叠隐藏。
+        const val MEDIA3_NOTIFICATION_GROUP_KEY = "media3_group_key"
         // 桌面歌词关闭后通知播放服务立即确认前台保活状态
         const val ACTION_REFRESH_FOREGROUND = "com.md3music.md3music.REFRESH_FOREGROUND"
         const val ACTION_PREV = "com.md3music.md3music.ACTION_PREV"
@@ -1410,12 +1418,12 @@ class AudioPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                // 用户停止播放：退出前台并移除 1002 保活通知，同时释放 WakeLock。
                 // MD3Music fork v34：前台登记已撤销，必须复位标志——同实例后续
                 // 的 fg start（线控唤醒链）依赖 ensureForeground 重新登记，
                 // flag 残留 true 会把 v32 的 5s 死线防护短路失效（服务被
                 // stopForeground 后不再 startForeground，5 秒内必崩）。
-                foregroundStarted = false
+                exitForeground()
                 releaseWakeLock()
                 isNowPlaying = false
                 isNowPlayingUpdatedAt = SystemClock.elapsedRealtime()
@@ -1545,7 +1553,7 @@ class AudioPlaybackService : Service() {
         // MD3Music fork v32：default 分支也履行 5s 死线——电量/权限驱动的
         // startForegroundService 拉起后若 startForeground 被拒，ensureForeground
         // 的 catch 会自停（规避 RemoteServiceException）；服务已在前台时它短路。
-        ensureForeground()
+        ensureForeground(isPlaying)
 
         showNotification(
             mediaId,
@@ -1826,68 +1834,94 @@ class AudioPlaybackService : Service() {
     }
 
     /// 解决方案B阶段5：前台服务保活通知。
-    /// 展示层已由媒体3 now-playing 通知（MD3MusicMediaSessionService）承载，本服务仍需保持前台
-    /// （后台 Flutter 引擎/WakeLock 保活）。
+    /// 展示层由媒体3 now-playing 通知（MD3MusicMediaSessionService）承载；本服务
+    /// 的 1002 保活通知只负责持有**真实常驻**的前台服务状态。
     ///
-    /// 阶段7（关键修复）：不再使用 Android 14+ 的 STOP_FOREGROUND_DETACH。
-    /// 实测（2026-08-30）DETACH 移除通知后，系统/部分 ROM 会把服务从 FGS 降级为普通 SVC
-    /// （日志：Service.startForeground() not allowed due to mAllowStartForeground false；
-    /// uidState: SVC；code:DENIED），此时进程变为后台状态 → 后台网络被系统/ROM 限制 →
-    /// 挂后台切歌时 URL/歌词/封面等新连接全部失败（现象：像断网但没断网）。
-    /// 改为常驻 startForeground：保活通知走 IMPORTANCE_MIN 静默渠道，
-    /// 通知对象持续存在，服务保持 FGS，进程不降级，后台网络不受限。
-    private fun startForegroundDetached(builder: NotificationCompat.Builder) {
-        // 不再给桌面歌词或 Media3 服务让位。播放服务自身保持 FGS，避免其他前台
-        // 服务状态切换期间出现保活空档，导致后台网络、切歌和歌曲留存被系统限制。
-        try {
+    /// 生命周期（后台停止播放 bug 的修复点）：
+    /// - 播放中（isPlaying == true）：startForeground(NOTIFICATION_ID, …) 后**不退出**
+    ///   前台，通知常驻（渠道 IMPORTANCE_NONE，状态栏默认不可见）。进程因此始终处于
+    ///   前台服务优先级，ExoPlayer 解码线程与 Flutter/Dart 引擎（切歌取链）在后台
+    ///   不会被系统冻结。
+    /// - 暂停 / 用户停止（ACTION_STOP/hideNotification）/ onDestroy：才
+    ///   stopForeground(STOP_FOREGROUND_REMOVE) 退出前台并释放 WakeLock。
+    ///
+    /// 历史教训：旧实现 startForeground 后立即 stopForeground(REMOVE)，把进程保活
+    /// 全权交给 media3 会话。media3 的前台状态是播放态驱动的，暂停/切歌瞬间会掉
+    /// 前台，且后台无法再次进入前台（ForegroundServiceStartNotAllowedException），
+    /// 于是后台放着放着进程被冻结 → 音频停、切歌失败，回前台才恢复。
+    ///
+    /// 返回是否成功处于前台。
+    private fun enterForeground(builder: NotificationCompat.Builder): Boolean {
+        return try {
+            // 幂等：同一 NOTIFICATION_ID 覆盖更新；已在前台时重复调用只是刷新通知。
             startForeground(NOTIFICATION_ID, builder.build())
             foregroundStarted = true
-            Log.d(TAG, "startForegroundDetached: foreground kept (no detach)")
+            true
         } catch (e: Throwable) {
-            // 阶段6修复：导航等 App 夺走音频焦点后本 App 转后台，此时通知更新触发
-            // 的服务启动可能被系统拒绝（ForegroundServiceStartNotAllowedException，
-            // mAllowStartForeground=false）。必须吞掉并自停，防止：
+            // 导航等 App 夺走音频焦点后本 App 转后台，此时新的前台登记可能被系统拒绝
+            // （ForegroundServiceStartNotAllowedException，mAllowStartForeground=false）。
+            // 必须吞掉，防止：
             // 1) 本次 startForeground 抛异常直接闪退；
             // 2) startForegroundService 已拉起服务但未成功 startForeground 时，
             //    5 秒后触发 RemoteServiceException("did not call startForeground") 二次崩溃。
-            // 播放本身由媒体3会话承载（MD3MusicMediaSessionService），本服务自停不影响播放。
-            Log.w(TAG, "startForegroundDetached rejected: ${e.javaClass.simpleName}: ${e.message}")
-            // MD3Music fork（方案B·封面修复）：仅当服务尚未成功进入前台时才自停
-            // （防 startForegroundService 已拉起但未 startForeground 的 5 秒崩溃）。
-            // 若服务已在运行（foregroundStarted=true，本次只是通知更新被拒），保留服务，
-            // 否则 onDestroy 会 recycle lastArtBitmap，导致后台封面线程注入时
-            // bitmap 已被回收（Can't compress a recycled bitmap），封面缺失。
+            Log.w(TAG, "startForeground rejected: ${e.javaClass.simpleName}: ${e.message}")
+            // 仅当服务尚未成功进入前台时才自停（防 5 秒死线崩溃）。
+            // 若服务已在前台（foregroundStarted=true，本次只是刷新被拒），保留服务，
+            // 否则 onDestroy 会解除 media3 host / 释放封面缓存，导致后台通知与封面异常。
             if (!foregroundStarted) {
                 try { stopSelf() } catch (_: Throwable) {}
             }
+            false
         }
     }
 
-    /// 前台服务占位通知：唤醒场景下服务可能刚被 startForegroundService 拉起，
-    /// 需要尽快进入前台。媒体3会话通知接管内容渲染（MD3MusicMediaSessionService
-    /// 的 provider 链），本占位只负责在 5s 死线内完成 startForeground 登记并
-    /// 在被系统拒绝时自停（startForegroundDetached 的 catch 崩溃防护依赖
-    /// foregroundStarted 只在成功后置位）。
-    ///
+    /// 退出前台态并移除 1002 保活通知（暂停 / 停止 / 服务销毁时调用）。
+    private fun exitForeground() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: Throwable) {
+            Log.w(TAG, "stopForeground failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        foregroundStarted = false
+    }
+
+    /// 构建 1002 保活通知：最低重要度、静默、不可划掉（与媒体3 now-playing 卡片并存）。
     /// 渠道必须与 showNotification/refreshKeepaliveForeground 一致用
     /// KEEPALIVE_CHANNEL_ID（同一 ID 1002 覆盖更新）：旧的 md3music_audio_playback
     /// 渠道曾发「准备播放」占位，随后保活通知换渠道发布，两个渠道的通知被
     /// SystemUI 当成两条并存 —— 播放后「准备播放」仍滞留通知栏（issue #245）。
-    private fun ensureForeground() {
+    private fun buildKeepaliveNotification(): NotificationCompat.Builder =
+        NotificationCompat.Builder(this, KEEPALIVE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle("")
+            .setContentText(KEEPALIVE_NOTIFICATION_TEXT)
+            .setContentIntent(launchPendingIntent())
+            .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setSilent(true)
+            // 并入 media3 媒体通知（1001）所在的同一分组，作为「非组摘要」子通知：
+            // 由 media3 卡片充当组摘要，本条被折叠进媒体卡片之下，不再单独占一行
+            // （部分 ROM 如 MIUI 会强制显示前台服务通知，靠分组折叠规避其“露脸”）。
+            // 分组键与 media3 DefaultMediaNotificationProvider 一致（真机 dumpsys 实测
+            // 为 media3_group_key）。
+            .setGroup(MEDIA3_NOTIFICATION_GROUP_KEY)
+            .setGroupSummary(false)
+
+    /// 前台服务占位登记：唤醒场景下服务可能刚被 startForegroundService 拉起，
+    /// 必须尽快 startForeground（5s 死线），否则 trigger RemoteServiceException。
+    /// 仅在尚未处于前台时执行；若当前并非播放态（线控唤醒尚未起播），登记后立即
+    /// 退出前台，保持历史行为（不因一次唤醒残留前台服务），起播后由
+    /// showNotification(isPlaying=true) 再常驻前台。
+    /// [isPlayingHint] 传入「本次 intent 声称的播放态」，避免起播瞬间先退出再进入。
+    private fun ensureForeground(isPlayingHint: Boolean = lastIsPlaying) {
         if (foregroundStarted) return
         try {
-            val builder = NotificationCompat.Builder(this, KEEPALIVE_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("")
-                .setContentText(KEEPALIVE_NOTIFICATION_TEXT)
-                .setContentIntent(launchPendingIntent())
-                .setOngoing(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPriority(NotificationCompat.PRIORITY_MIN)
-                .setOnlyAlertOnce(true)
-                .setShowWhen(false)
-                .setSilent(true)
-            startForegroundDetached(builder)
+            if (enterForeground(buildKeepaliveNotification()) && !isPlayingHint) {
+                exitForeground()
+            }
         } catch (_: Exception) {}
     }
 
@@ -1902,19 +1936,7 @@ class AudioPlaybackService : Service() {
             return
         }
         try {
-            val pendingIntent = launchPendingIntent()
-            val builder = NotificationCompat.Builder(this, KEEPALIVE_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("")
-                .setContentText(KEEPALIVE_NOTIFICATION_TEXT)
-                .setContentIntent(pendingIntent)
-                .setOngoing(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPriority(NotificationCompat.PRIORITY_MIN)
-                .setOnlyAlertOnce(true)
-                .setShowWhen(false)
-                .setSilent(true)
-            startForegroundDetached(builder)
+            enterForeground(buildKeepaliveNotification())
         } catch (_: Throwable) {}
     }
 
@@ -2275,9 +2297,8 @@ class AudioPlaybackService : Service() {
                         result.success(true)
                     }
                     "hideNotification" -> {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        // MD3Music fork v34：同 ACTION_STOP，前台登记撤销后复位标志。
-                        foregroundStarted = false
+                        // 播放结束/退出：退出前台并移除 1002 保活通知。
+                        exitForeground()
                         releaseWakeLock()
                         isNowPlaying = false
                         isNowPlayingUpdatedAt = SystemClock.elapsedRealtime()
@@ -2629,26 +2650,30 @@ class AudioPlaybackService : Service() {
                 manager.deleteNotificationChannel("md3music_audio_playback")
             } catch (_: Exception) {}
 
-            // 保活通知专用频道：最低重要度静默显示；用户可长按通知进入系统设置关闭。
+            // 保活通知专用频道：默认不显示。使用 IMPORTANCE_NONE 做渠道级屏蔽，
+            // 通知不会出现在通知栏/锁屏；前台服务仍保持 FGS 状态，后台网络与切歌
+            // 不受影响（与 DETACH 不同，屏蔽通知不会把服务降级）。
             try {
-                // 旧频道以 IMPORTANCE_NONE 创建，Android 不保证同 ID 删除重建后会采用
-                // 新重要度；迁移到 v2 ID，并清理旧的隐藏频道，确保升级安装后能显示。
+                // 渠道一旦创建 importance 不可改：先清理历史 v1/v2（v2 曾以
+                // IMPORTANCE_MIN 可见），并以 v3 新 ID 建 IMPORTANCE_NONE 渠道，
+                // 确保升级安装后也默认不显示。
                 manager.deleteNotificationChannel(LEGACY_KEEPALIVE_CHANNEL_ID)
+                manager.deleteNotificationChannel(LEGACY_VISIBLE_KEEPALIVE_CHANNEL_ID)
                 val existingKeepalive = manager.getNotificationChannel(KEEPALIVE_CHANNEL_ID)
                 if (existingKeepalive != null &&
-                    existingKeepalive.importance != NotificationManager.IMPORTANCE_MIN) {
-                    // 渠道一旦创建 importance 不可改，必须先删后按最低重要度重建
+                    existingKeepalive.importance != NotificationManager.IMPORTANCE_NONE) {
+                    // 渠道 importance 不可改，必须先删后按 NONE 重建
                     manager.deleteNotificationChannel(KEEPALIVE_CHANNEL_ID)
                 }
                 manager.createNotificationChannel(
                     NotificationChannel(
                         KEEPALIVE_CHANNEL_ID,
                         "播放保活",
-                        NotificationManager.IMPORTANCE_MIN
+                        NotificationManager.IMPORTANCE_NONE
                     ).apply {
-                        description = "前台保活增强歌曲留存，可在系统通知设置中关闭"
+                        description = "后台播放保活，默认不显示通知，可在系统通知设置中开启"
                         setShowBadge(false)
-                        lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                        lockscreenVisibility = NotificationCompat.VISIBILITY_SECRET
                         setSound(null, null)
                         enableVibration(false)
                     }
@@ -2899,8 +2924,8 @@ class AudioPlaybackService : Service() {
         lastDesktopLyricEnabled = desktopLyricEnabled
         lastIsFavorited = isFavorited
         lastDuration = duration
-        // startForeground 的登记在下方 startForegroundDetached 里完成（成功才置
-        // foregroundStarted），被系统拒绝时 catch 的自停防护保持可达（v32）。
+        // 前台登记在下方 enterForeground 里完成（成功才置 foregroundStarted），
+        // 被系统拒绝时 catch 的自停防护保持可达（v32）。
         // 方案B阶段4：随通知更新把桌面歌词/收藏状态推到媒体3会话（渲染成通知栏按钮）。
         pushMedia3CustomActions(
             desktopLyricEnabled,
@@ -2910,31 +2935,28 @@ class AudioPlaybackService : Service() {
         val displayTitle = originalTitle
         val displayArtist = originalArtist
 
-        // 点击保活通知回到 App（懒加载一次，后续共用）
-        val pendingIntent = launchPendingIntent()
-
         // 方案B阶段5：自定义 MediaSessionCompat 已移除，展示层由媒体3 now-playing 通知承载。
-        // 本服务仍须 startForeground 保持前台（Android 8+ 硬性要求），故构建静默保活通知。
-        // 使用最低重要度频道常驻（不 DETACH），并给出关闭入口提示。
-        val builder = NotificationCompat.Builder(this, KEEPALIVE_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
-            .setContentTitle("")
-            .setContentText(KEEPALIVE_NOTIFICATION_TEXT)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPriority(NotificationCompat.PRIORITY_MIN)  // 最小打扰，避免与媒体3通知并列醒目
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setSilent(true)
+        // 本服务的 1002 保活通知只负责持有真实常驻的前台状态：播放中不退出前台，
+        // 进程因此不被系统冻结（后台放着放着停播的根因）。
+        // 用最低重要度频道常驻（不 DETACH），并给出关闭入口提示。
+        val builder = buildKeepaliveNotification()
 
         // 封面加载：支持 http(s):// / content:// / local:// / file:// / 文件路径
         val effectiveArtUrl = artUrl ?: fallbackFilePath
 
-        // 先立即进入前台（保活通知常驻，避免 startForegroundService 的 5 秒限制；
-        // 不再 DETACH，防止服务被系统降级导致后台网络受限）；
-        // 元数据由媒体3会话注入（见下），无需本服务发布 MediaSession 元数据。
-        startForegroundDetached(builder)
+        // 播放中：进入/刷新前台并**保持**（通知常驻、WakeLock 全程持有），
+        // 直到暂停 / 停止 / onDestroy 才退出。
+        // 暂停：仍须先 startForeground（满足 startForegroundService 的 5 秒死线，
+        // 否则 RemoteServiceException），随后立即退出前台并移除通知。
+        if (isPlaying) {
+            acquireWakeLock(this)
+        } else {
+            releaseWakeLock()
+        }
+        enterForeground(builder)
+        if (!isPlaying) {
+            exitForeground()
+        }
         scheduleMetadataRefresh()
 
         // P0: 不再广播「无 bitmap」的首帧 metadata——SystemUI 控制中心主面板
@@ -3299,6 +3321,8 @@ class AudioPlaybackService : Service() {
         // MD3Music fork: 取消原子随身听 25s 重发定时器
         vivoAtomicHandler.removeCallbacksAndMessages(null)
         releaseWakeLock()
+        // 服务销毁即退出前台（移除 1002 保活通知），不留悬挂的 FGS 登记。
+        exitForeground()
         // lastArtBitmap 可能仍由 MediaSession 或桌面组件引用，销毁服务时不能 recycle。
         lastArtBitmap = null
         // 缩略图同样可能已被媒体元数据借用；解除本地引用后交给 GC 回收。

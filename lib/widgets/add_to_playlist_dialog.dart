@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:m3e_core/m3e_core.dart';
 
+import '../core/source/song_identity.dart';
 import '../core/utils/app_toast.dart';
+import '../data/models/song.dart';
 import '../services/kugou_api/kugou_api_client.dart';
 import '../services/kugou_api/kugou_models.dart';
+import '../services/netease/netease_account_service.dart';
 import '../utils/playlist_order_utils.dart';
 import '../utils/playlist_write_payload.dart';
 import 'smart_artwork_image.dart';
@@ -21,6 +24,13 @@ Future<void> showAddToPlaylistDialog(
   BuildContext context,
   dynamic song,
 ) async {
+  // 网易云平台歌曲 + 已登录网易云：收藏到网易云账号歌单（独立于酷狗账号）。
+  if (song is Song &&
+      song.effectivePlatform == 'netease' &&
+      NeteaseAccountService.instance.isLoggedIn) {
+    return _showNeteaseAddToPlaylistDialog(context, song);
+  }
+
   final api = KugouApiClient();
   if (!api.isLoggedIn) {
     showToast('请先登录', long: true);
@@ -245,4 +255,124 @@ Future<void> addSongToPlaylist(
       .catchError((_) {
         // 网络错误等，同样静默处理
       });
+}
+
+/// 网易云「添加到歌单」对话框：列出当前网易云账号的歌单（排除「我喜欢的音乐」，
+/// 它由红心机制维护），点击后调用 [NeteaseAccountService.addSongToPlaylist]。
+Future<void> _showNeteaseAddToPlaylistDialog(
+  BuildContext context,
+  Song song,
+) async {
+  final svc = NeteaseAccountService.instance;
+  showDialog(
+    context: context,
+    builder: (dialogContext) {
+      return FutureBuilder<List<NeteasePlaylist>>(
+        future: svc.getUserPlaylists(),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const AlertDialog(
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  M3ELoadingIndicator(
+                    constraints: BoxConstraints.tightFor(
+                      width: 32,
+                      height: 32,
+                    ),
+                  ),
+                  SizedBox(height: 16),
+                  Text('加载歌单中...'),
+                ],
+              ),
+            );
+          }
+
+          if (snapshot.hasError || snapshot.data == null) {
+            return AlertDialog(
+              title: const Text('错误'),
+              content: const Text('获取歌单失败'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          }
+
+          // 「我喜欢的音乐」走红心机制，不作为收藏目标。
+          final playlists =
+              snapshot.data!.where((p) => !p.isLiked).toList();
+
+          if (playlists.isEmpty) {
+            return AlertDialog(
+              title: const Text('我的歌单'),
+              content: const Text('暂无歌单，请先在网易云创建歌单'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          }
+
+          return AlertDialog(
+            title: const Text('添加到网易云歌单'),
+            content: SizedBox(
+              width: 300,
+              height: 400,
+              child: ListView.builder(
+                itemCount: playlists.length,
+                itemBuilder: (context, index) {
+                  final playlist = playlists[index];
+                  return ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 12),
+                    leading: SmartArtworkImage(
+                      artworkUri: playlist.coverUrl,
+                      size: 44,
+                      borderRadius: 6,
+                    ),
+                    title: Text(playlist.name),
+                    subtitle: Text('${playlist.songCount} 首'),
+                    onTap: () {
+                      Navigator.pop(dialogContext);
+                      _addSongToNeteasePlaylist(song, playlist);
+                    },
+                  );
+                },
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+}
+
+/// 把网易云歌曲收藏到指定网易云歌单（后台异步，不依赖已关闭的对话框 context）。
+Future<void> _addSongToNeteasePlaylist(
+  Song song,
+  NeteasePlaylist playlist,
+) async {
+  final trackId = int.tryParse(song.rawSourceId) ?? 0;
+  final pid = int.tryParse(playlist.id) ?? 0;
+  if (trackId <= 0 || pid <= 0) {
+    showToast('歌曲或歌单信息无效', long: true);
+    return;
+  }
+  try {
+    await NeteaseAccountService.instance.addSongToPlaylist(pid, trackId);
+    showToast('已添加到「${playlist.name}」');
+  } catch (e) {
+    showToast('收藏失败：$e', long: true);
+  }
 }

@@ -58,3 +58,91 @@ class MenuActionCell extends StatelessWidget {
     );
   }
 }
+
+/// 网易云风格的竖排动作行：左侧图标 + 文字，右侧可选灰色说明值
+/// （如歌手名 / 专辑名 / 评论数）。
+///
+/// 与 [MenuActionCell]（宫格）并存：歌曲详情菜单改用本竖排列表样式，
+/// 播放页右上角等其它宫格菜单仍沿用 [MenuActionCell]，互不影响。
+class MenuActionRow extends StatelessWidget {
+  const MenuActionRow({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+    this.enabled = true,
+    this.trailing,
+  });
+
+  /// 行首图标。
+  final IconData icon;
+
+  /// 主文字。
+  final String label;
+
+  /// 点击回调（调用方负责先关闭当前弹层再执行动作）。
+  final VoidCallback onTap;
+
+  /// 激活态：为 true 时图标与文字用主题色 primary 高亮。
+  final bool active;
+
+  /// 是否允许点击。禁用时保留入口但以灰色显示。
+  final bool enabled;
+
+  /// 右侧灰色说明文字（歌手 / 专辑 / 计数等），为空则不显示。
+  final String? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final disabledColor = cs.onSurface.withValues(alpha: 0.38);
+    final iconColor = !enabled
+        ? disabledColor
+        : active
+        ? cs.primary
+        : cs.onSurfaceVariant;
+    final labelColor = !enabled
+        ? disabledColor
+        : active
+        ? cs.primary
+        : cs.onSurface;
+    return InkWell(
+      onTap: enabled ? onTap : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
+        child: Row(
+          children: [
+            Icon(icon, size: 22, color: iconColor),
+            const SizedBox(width: 18),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w500,
+                  color: labelColor,
+                ),
+              ),
+            ),
+            if (trailing != null && trailing!.isNotEmpty) ...[
+              const SizedBox(width: 12),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 170),
+                child: Text(
+                  trailing!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

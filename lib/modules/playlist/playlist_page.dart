@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -39,6 +41,7 @@ import '../../widgets/keyboard_expand_sheet.dart';
 import '../player/secondary_mini_player.dart';
 import 'playlist_songs_loader.dart';
 import '../../services/kugou_api/playlist_track_order.dart';
+import '../../sources/lx/lx_catalog.dart';
 
 class PlaylistPage extends StatefulWidget {
   /// 可选扩展：对显示列表应用变换（默认关闭，由宿主注入，用于筛选等）。
@@ -100,11 +103,19 @@ class _PlaylistPageState extends State<PlaylistPage> {
   bool _isCollected = false;
   String? _collectedListId;
 
+  /// 换源歌单的播放次数（由平台接口提供，取不到保持 0 不展示）。
+  int _lxPlayCount = 0;
+
   /// 当前歌单是否来自换源脚本平台（非酷狗）。
   ///
   /// 脚本平台的推荐歌单没有酷狗侧的歌单 ID：评论入口不展示，
   /// 相似歌单则按歌单名到酷狗搜索后再取相似（「相似歌单用酷狗」口径）。
   bool get _isForeignPlaylist => _songs.isNotEmpty && _songs.first.isScriptSong;
+
+  /// 换源平台歌单（网易云/QQ/酷狗概念等 LX 脚本音源，id 形如 `lxpl:...`）。
+  /// 这类歌单的歌曲顺序应以平台接口返回为准：默认保持原生顺序，不复用酷狗那套
+  /// 全局排序偏好，避免被「按歌名/降序」等偏好打乱成与官方不一致的顺序。
+  bool get _isLxPlaylist => widget.playlist.id.startsWith('lxpl:');
 
   // 排序
   PlaylistSongSort _sortBy = PlaylistSongSort.time;
@@ -238,7 +249,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
   @override
   void initState() {
     super.initState();
-    _sortAscending = widget.isAlbum || widget.isDefaultFavorite;
+    _sortAscending =
+        widget.isAlbum || widget.isDefaultFavorite || _isLxPlaylist;
     // ignore: avoid_print
     print('[FlashTrace] PlaylistPage initState id=${widget.playlist.id} '
         'name=${widget.playlist.name} hash=$hashCode');
@@ -288,9 +300,10 @@ class _PlaylistPageState extends State<PlaylistPage> {
     }
     await waitUntilBottomChromeSettled(context);
     if (!mounted) return;
-    // 「我的收藏」里的歌单：先 await 缓存就位（避免 dio 失败先于
-    // SharedPreferences 读到 cache，导致 _error 覆盖了缓存歌曲列表）
-    if (widget.isInMyFavorites) {
+    // 「我的收藏」里的歌单 / 换源歌单：先 await 缓存就位（避免 dio 失败先于
+    // SharedPreferences 读到 cache，导致 _error 覆盖了缓存歌曲列表）。
+    // 换源歌单（网易云等）也走缓存，进入即「秒开」再后台刷新。
+    if (widget.isInMyFavorites || _isLxPlaylist) {
       await _loadCachedSongs();
     }
     if (!mounted) return;
@@ -311,6 +324,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
           // 兜底：清掉之前网络失败留下的错误文案（dio 失败通常比
           // SharedPreferences 快，会先写 _error 覆盖 UI）
           _error = null;
+          // 缓存换了歌曲源，必须让展示列表缓存失效，否则仍显示空列表。
+          _invalidateDisplaySongs();
         });
       }
     } catch (_) {
@@ -322,6 +337,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
   /// `subscribedListId` 优先（用户订阅/收藏版本的 listid），其次 `listCreateListid`（自建），
   /// 最后 fallback 到 `id`。
   String? _cacheKey() {
+    // 换源歌单（网易云等）：按歌单 id（lxpl:平台:id）缓存，与加载器一致。
+    if (_isLxPlaylist) return widget.playlist.id;
     if (!widget.isInMyFavorites) return null;
     return widget.playlist.subscribedListId ??
         widget.playlist.listCreateListid ??
@@ -475,9 +492,11 @@ class _PlaylistPageState extends State<PlaylistPage> {
 
   String get _sortByKey =>
       widget.isAlbum ? 'album_song_sort_by' :
+      _isLxPlaylist ? 'lx_playlist_song_sort_by' :
       widget.isDefaultFavorite ? _kFavoriteSortByKey : _kSortByKey;
   String get _sortAscKey =>
       widget.isAlbum ? 'album_song_sort_asc' :
+      _isLxPlaylist ? 'lx_playlist_song_sort_asc' :
       widget.isDefaultFavorite ? _kFavoriteSortAscKey : _kSortAscKey;
 
   Future<void> _loadAlphabetIndexBarPreference() async {
@@ -495,7 +514,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
     setState(() {
       _sortBy = restored;
       _sortAscending = prefs.getBool(_sortAscKey) ??
-          (widget.isAlbum || widget.isDefaultFavorite);
+          (widget.isAlbum || widget.isDefaultFavorite || _isLxPlaylist);
       _invalidateDisplaySongs();
     });
     // 恢复的维度若依赖播放数据，立即补加载
@@ -1240,7 +1259,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
 
   Future<void> _fetchSongs() async {
     setState(() {
-      _isLoading = true;
+      // 已有缓存歌曲时后台刷新，不整页转圈（保持「秒开」的列表一直可见）。
+      _isLoading = _songs.isEmpty;
       _error = null;
     });
     try {
@@ -1296,11 +1316,49 @@ class _PlaylistPageState extends State<PlaylistPage> {
         });
       }
     }
+    // 换源歌单：顺带取播放次数（与歌曲加载同源缓存命中，取不到保持 0）。
+    await _loadLxPlayCount();
     if (mounted) {
       setState(() {
         _isLoading = false;
       });
     }
+  }
+
+  /// 取换源歌单的播放次数；酷狗等无此字段的平台保持 0（详情页不展示）。
+  Future<void> _loadLxPlayCount() async {
+    final lxRef = parseLxRef(widget.playlist.id, 'lxpl');
+    if (lxRef == null) return;
+    final catalog = lxCatalogFor(lxRef.platform);
+    if (catalog == null) return;
+    try {
+      final count = await catalog.playlistPlayCount(lxRef.rawId);
+      if (!mounted || count == _lxPlayCount) return;
+      setState(() => _lxPlayCount = count);
+    } catch (_) {
+      // 播放次数属于装饰信息，失败时静默保持 0。
+    }
+  }
+
+  /// 播放次数的亿/万缩写（与 MV 详情口径一致）。
+  String _formatPlayCount(int count) {
+    if (count >= 100000000) return '${(count / 100000000).toStringAsFixed(1)}亿';
+    if (count >= 10000) return '${(count / 10000).toStringAsFixed(1)}万';
+    return '$count';
+  }
+
+  /// 总时长：网易云风格「x小时y分钟」/「y分钟」/「y分z秒」。
+  String _formatTotalDuration(List<Song> songs) {
+    var totalSeconds = 0;
+    for (final s in songs) {
+      totalSeconds += s.duration.inSeconds;
+    }
+    if (totalSeconds <= 0) return '';
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    if (hours > 0) return '$hours小时$minutes分钟';
+    if (minutes > 0) return '$minutes分钟';
+    return '$minutes分${totalSeconds % 60}秒';
   }
 
   @override
@@ -1333,10 +1391,14 @@ class _PlaylistPageState extends State<PlaylistPage> {
     final displayPlaylist = widget.playlist.copyWith(
       songs: _songs,
       artworkUri: effectiveArtwork,
+      // 换源歌单的播放次数来自平台接口；取不到则沿用传入值（可能为 0）。
+      playCount: _lxPlayCount > 0 ? _lxPlayCount : null,
     );
     final useBackgroundImage = context
         .watch<ThemeProvider>()
         .useBackgroundImage;
+    // 当前展示歌曲的累计时长（网易云式「x小时y分钟」）。
+    final totalDurationText = _formatTotalDuration(_displaySongs);
 
     // 可选扩展：筛选/变换状态变更时重建本页（默认监听空信号，无额外开销）
     return ListenableBuilder(
@@ -1549,62 +1611,89 @@ class _PlaylistPageState extends State<PlaylistPage> {
                                 horizontal: AppSpacing.lg,
                                 vertical: AppSpacing.sm,
                               ),
-                              child: Row(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Expanded(
-                                    child: FilledButton.icon(
-                                      onPressed: _trackOrder != null ? null : () {
-                                        final songs = _displaySongs;
-                                        if (songs.isNotEmpty) {
-                                          context
-                                              .read<PlayerProvider>()
-                                              .playOnlinePlaylist(songs, 0);
-                                        }
-                                      },
-                                      icon: const Icon(Icons.play_arrow),
-                                      label: Text(
-                                        '播放全部${_isSearching && _searchQuery.isNotEmpty ? ' (${_displaySongs.length})' : ''}',
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: FilledButton.icon(
+                                          onPressed: _trackOrder != null
+                                              ? null
+                                              : () {
+                                                  final songs = _displaySongs;
+                                                  if (songs.isNotEmpty) {
+                                                    context
+                                                        .read<PlayerProvider>()
+                                                        .playOnlinePlaylist(
+                                                          songs,
+                                                          0,
+                                                        );
+                                                  }
+                                                },
+                                          icon: const Icon(Icons.play_arrow),
+                                          label: Text(
+                                            '播放全部${_isSearching && _searchQuery.isNotEmpty ? ' (${_displaySongs.length})' : ''}',
+                                          ),
+                                        ),
+                                      ),
+                                      const Gap(AppSpacing.md),
+                                      Expanded(
+                                        child: OutlinedButton.icon(
+                                          onPressed: _trackOrder != null
+                                              ? null
+                                              : () {
+                                                  final songs = _displaySongs;
+                                                  if (songs.isNotEmpty) {
+                                                    final shuffled =
+                                                        List<Song>.from(songs)
+                                                          ..shuffle();
+                                                    context
+                                                        .read<PlayerProvider>()
+                                                        .playOnlinePlaylist(
+                                                          shuffled,
+                                                          0,
+                                                        );
+                                                  }
+                                                },
+                                          icon: const Icon(Icons.shuffle),
+                                          label: const Text('随机播放'),
+                                        ),
+                                      ),
+                                      // 红心收藏按钮：搜索/发现页需要收藏功能，保留显示；
+                                      // 「我收藏」和「我创建的歌单」可通过长按删除，隐藏红心。
+                                      if (!widget.isInMyFavorites &&
+                                          !widget.isUserCreated) ...[
+                                        const Gap(AppSpacing.md),
+                                        IconButton.filledTonal(
+                                          onPressed: _isCollected
+                                              ? _uncollectPlaylist
+                                              : _collectPlaylist,
+                                          icon: Icon(
+                                            _isCollected
+                                                ? Icons.favorite
+                                                : Icons.favorite_border,
+                                            color: _isCollected
+                                                ? colorScheme.error
+                                                : null,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  // 网易云式总时长：与歌曲数一起展示当前列表的累计时长。
+                                  if (totalDurationText.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(
+                                        top: AppSpacing.xs,
+                                      ),
+                                      child: Text(
+                                        '共 ${_displaySongs.length} 首 · 总时长 $totalDurationText',
+                                        style: textTheme.labelSmall?.copyWith(
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  const Gap(AppSpacing.md),
-                                  Expanded(
-                                    child: OutlinedButton.icon(
-                                      onPressed: _trackOrder != null ? null : () {
-                                        final songs = _displaySongs;
-                                        if (songs.isNotEmpty) {
-                                          final shuffled = List<Song>.from(
-                                            songs,
-                                          )..shuffle();
-                                          context
-                                              .read<PlayerProvider>()
-                                              .playOnlinePlaylist(shuffled, 0,
-                                                );
-                                        }
-                                      },
-                                      icon: const Icon(Icons.shuffle),
-                                      label: const Text('随机播放'),
-                                    ),
-                                  ),
-                                  // 红心收藏按钮：搜索/发现页需要收藏功能，保留显示；
-                                  // 「我收藏」和「我创建的歌单」可通过长按删除，隐藏红心。
-                                  if (!widget.isInMyFavorites &&
-                                      !widget.isUserCreated) ...[
-                                    const Gap(AppSpacing.md),
-                                    IconButton.filledTonal(
-                                      onPressed: _isCollected
-                                          ? _uncollectPlaylist
-                                          : _collectPlaylist,
-                                      icon: Icon(
-                                        _isCollected
-                                            ? Icons.favorite
-                                            : Icons.favorite_border,
-                                        color: _isCollected
-                                            ? colorScheme.error
-                                            : null,
-                                      ),
-                                    ),
-                                  ],
                                 ],
                               ),
                             ),
@@ -1857,6 +1946,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
               setState(() {
                 _sortBy = value;
                 _sortAscending = (widget.isAlbum && value == PlaylistSongSort.time) ||
+                    (_isLxPlaylist && value == PlaylistSongSort.time) ||
                     !_descendingByDefault.contains(value);
                 _invalidateDisplaySongs();
               });
@@ -1905,6 +1995,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
   String? _cachedFsArtwork;
   String? _cachedFsCreator;
   int _cachedFsSongCount = -1;
+  int _cachedFsPlayCount = -1;
   bool? _cachedFsUseBgImage;
   ColorScheme? _cachedFsColorScheme;
 
@@ -1920,6 +2011,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
         _cachedFsArtwork == displayPlaylist.artworkUri &&
         _cachedFsCreator == displayPlaylist.creator &&
         _cachedFsSongCount == _songs.length &&
+        _cachedFsPlayCount == displayPlaylist.playCount &&
         _cachedFsUseBgImage == useBackgroundImage &&
         _cachedFsColorScheme == colorScheme) {
       return _cachedFlexibleSpace!;
@@ -1928,6 +2020,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
     _cachedFsArtwork = displayPlaylist.artworkUri;
     _cachedFsCreator = displayPlaylist.creator;
     _cachedFsSongCount = _songs.length;
+    _cachedFsPlayCount = displayPlaylist.playCount;
     _cachedFsUseBgImage = useBackgroundImage;
     _cachedFsColorScheme = colorScheme;
     _cachedFlexibleSpace = RepaintBoundary(
@@ -1947,29 +2040,55 @@ class _PlaylistPageState extends State<PlaylistPage> {
             // 标题透明度连续映射：可用高度充足时全显示（1.0），折叠到阈值
             // 以下时淡出（0.0），实现平滑淡出而非折叠瞬间直接消失。
             final textOpacity = ((availH - 100) / 22).clamp(0.0, 1.0);
+            // 有封面时用封面大图高斯模糊做背景（网易云风格）。
+            final hasCover = (displayPlaylist.artworkUri ?? '').isNotEmpty;
             return Stack(
               fit: StackFit.expand,
               children: [
-                Container(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        // 开启壁纸时主题色渐变半透明（alpha 0.5）叠加在壁纸上：
-                        // 主题色渐变可见且壁纸透出；未开启时实色渐变
-                        useBackgroundImage
-                            ? colorScheme.primaryContainer.withValues(
-                                alpha: 0.35,
-                              )
-                            : colorScheme.primaryContainer,
-                        // 底部渐变到透明：启用全局背景图（页面背景透明）时，
-                        // 若此处仍是实色 surface 会与下方背景图形成接缝穿帮。
-                        colorScheme.surface.withValues(alpha: 0),
-                      ],
+                // 背景层：有封面时用封面大图高斯模糊（网易云风格），无封面回退主题色渐变。
+                if (hasCover)
+                  Transform.scale(
+                    scale: 1.2,
+                    child: ImageFiltered(
+                      imageFilter: ui.ImageFilter.blur(sigmaX: 48, sigmaY: 48),
+                      child: CachedNetworkImage(
+                        imageUrl: displayPlaylist.artworkUri!,
+                        fit: BoxFit.cover,
+                        memCacheWidth: 360,
+                        memCacheHeight: 360,
+                        errorWidget: (_, _, _) => _headerGradientFallback(
+                          colorScheme,
+                          useBackgroundImage,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  _headerGradientFallback(
+                    colorScheme,
+                    useBackgroundImage,
+                  ),
+                // 模糊背景上压一层渐变遮罩：保证标题可读，并在底部淡出衔接页面背景。
+                if (hasCover)
+                  IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            colorScheme.surface.withValues(alpha: 0.46),
+                            colorScheme.surface.withValues(alpha: 0.62),
+                            useBackgroundImage
+                                ? colorScheme.surface.withValues(alpha: 0)
+                                : colorScheme.surface,
+                          ],
+                          stops: const [0, 0.55, 1],
+                        ),
+                      ),
                     ),
                   ),
-                  child: SafeArea(
+                SafeArea(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(
                         AppSpacing.xl,
@@ -2083,7 +2202,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
                                         ),
                                         const Gap(AppSpacing.xs),
                                         Text(
-                                          '${displayPlaylist.creator ?? ''} · ${_songs.length} 首',
+                                          '${displayPlaylist.creator ?? ''} · ${_songs.length} 首'
+                                          '${displayPlaylist.playCount > 0 ? ' · ${_formatPlayCount(displayPlaylist.playCount)}次播放' : ''}',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: textTheme.labelMedium?.copyWith(
@@ -2101,7 +2221,6 @@ class _PlaylistPageState extends State<PlaylistPage> {
                       ),
                     ),
                   ),
-                ),
               ],
             );
           },
@@ -2109,6 +2228,31 @@ class _PlaylistPageState extends State<PlaylistPage> {
       ),
     );
     return _cachedFlexibleSpace!;
+  }
+
+  /// 页头无封面（或封面加载失败）时的主题色渐变兜底。
+  Widget _headerGradientFallback(
+    ColorScheme colorScheme,
+    bool useBackgroundImage,
+  ) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            // 开启壁纸时主题色渐变半透明（alpha 0.35）叠加在壁纸上：
+            // 主题色渐变可见且壁纸透出；未开启时实色渐变
+            useBackgroundImage
+                ? colorScheme.primaryContainer.withValues(alpha: 0.35)
+                : colorScheme.primaryContainer,
+            // 底部渐变到透明：启用全局背景图（页面背景透明）时，
+            // 若此处仍是实色 surface 会与下方背景图形成接缝穿帮。
+            colorScheme.surface.withValues(alpha: 0),
+          ],
+        ),
+      ),
+    );
   }
 
   /// 离线时无缓存歌曲的空状态：仅展示歌单元数据，不显示错误页面。

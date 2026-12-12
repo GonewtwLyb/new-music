@@ -24,11 +24,11 @@ class ScriptMediaCacheService extends ChangeNotifier {
   static const String _coverDirName = 'covers';
   static const String _lyricDirName = 'lyrics';
 
-  /// 封面缓存默认上限 128MB。
-  static const int kDefaultCoverMaxBytes = 128 * 1024 * 1024;
+  /// 封面缓存默认上限 600MB。
+  static const int kDefaultCoverMaxBytes = 600 * 1024 * 1024;
 
-  /// 歌词缓存默认上限 32MB。
-  static const int kDefaultLyricMaxBytes = 32 * 1024 * 1024;
+  /// 歌词缓存默认上限 300MB。
+  static const int kDefaultLyricMaxBytes = 300 * 1024 * 1024;
 
   /// 单张封面下载超时；超时则回退使用原 URL，不阻塞播放。
   static const Duration _downloadTimeout = Duration(seconds: 6);

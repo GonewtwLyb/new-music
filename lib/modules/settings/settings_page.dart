@@ -3376,6 +3376,16 @@ class _SettingsPageState extends State<SettingsPage>
             },
           ),
         ),
+        // 只显示文字（隐藏图标）：竖屏底栏改为纯文字条（无图标）。
+        SwitchListTile(
+          title: const Text('只显示文字'),
+          subtitle: const Text('隐藏图标，底部导航栏只显示文字'),
+          value: context.watch<ThemeProvider>().navTextOnly,
+          onChanged: (value) {
+            AppHaptics.lightImpact(HapticCategory.control);
+            context.read<ThemeProvider>().setNavTextOnly(value);
+          },
+        ),
         // search: 二级页面 详情页 隐藏底栏 收起导航栏 菜单底栏 底部导航栏 保留导航栏 secondary page hide navigation bar
         SwitchListTile(
           title: const Text('二级页面隐藏菜单底栏'),

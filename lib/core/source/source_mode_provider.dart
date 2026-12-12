@@ -28,12 +28,14 @@ class SourceModeProvider extends ChangeNotifier {
   bool _fallbackEnabled = true;
   bool _showSourceBadge = true;
   UrlCacheStrategy _urlCacheStrategy = UrlCacheStrategy.instant;
+  int _prefetchCount = 3;
 
   SourceMode get mode => _mode;
   bool get isScriptMode => _mode == SourceMode.script;
   bool get fallbackEnabled => _fallbackEnabled;
   bool get showSourceBadge => _showSourceBadge;
   UrlCacheStrategy get urlCacheStrategy => _urlCacheStrategy;
+  int get prefetchCount => _prefetchCount;
 
   void _sync() {
     var changed = false;
@@ -51,6 +53,10 @@ class SourceModeProvider extends ChangeNotifier {
     }
     if (_urlCacheStrategy != manager.urlCacheStrategy) {
       _urlCacheStrategy = manager.urlCacheStrategy;
+      changed = true;
+    }
+    if (_prefetchCount != manager.prefetchCount) {
+      _prefetchCount = manager.prefetchCount;
       changed = true;
     }
     if (changed) notifyListeners();
@@ -73,6 +79,11 @@ class SourceModeProvider extends ChangeNotifier {
 
   Future<void> setShowSourceBadge(bool value) async {
     await manager.setShowSourceBadge(value);
+    _sync();
+  }
+
+  Future<void> setPrefetchCount(int value) async {
+    await manager.setPrefetchCount(value);
     _sync();
   }
 

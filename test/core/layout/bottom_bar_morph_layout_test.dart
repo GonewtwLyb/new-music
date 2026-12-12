@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,8 +15,14 @@ import 'package:md3music/modules/player/player_bar_progress_painter.dart';
 void main() {
   const double w = 400.0;
   const double h = 869.0;
-  // 常驻条：全宽、顶端 700（底端 750 → 下方 50 是底栏）。
-  const Rect resident = Rect.fromLTWH(0, 700, w, 50);
+  // 常驻条：浮起胶囊**本体**（左右各内缩悬浮留白 8、距底栏 6、高 56），底端 750
+  // （下方 50 是底栏）。登记的端点就是这个本体矩形，不含留白带。
+  const Rect resident = Rect.fromLTWH(
+    kMorphResidentSideMargin,
+    750.0 - kMorphResidentBarHeight,
+    w - kMorphResidentSideMargin * 2,
+    kMorphResidentBarHeight,
+  );
   // 胶囊：左右各 16、底端到屏底（高 = discReservedBottom = 76）。
   final Rect capsule = Rect.fromLTWH(
     kMorphCapsuleSideInset,
@@ -31,29 +39,41 @@ void main() {
 
   group('p = 0 逐值等于常驻条端点', () {
     final g = at(0);
-    test('条体几何', () {
+    test('条体几何（浮起胶囊：圆角 28、本体宽 = 屏宽 − 两侧留白）', () {
       expect(g.t, 0.0);
-      expect(g.barLeft, 0.0);
+      expect(g.barLeft, kMorphResidentSideMargin);
+      expect(g.barLeft, resident.left);
       expect(g.barTop, resident.top);
-      expect(g.barWidth, w);
+      expect(g.barWidth, w - kMorphResidentSideMargin * 2);
+      expect(g.barWidth, resident.width);
       expect(g.barHeight, kMorphResidentBarHeight);
-      expect(g.barRadius, 0.0);
+      expect(g.barHeight, 56.0);
+      // 常驻端不是直角通栏条，而是 stadium 圆角胶囊（半径 = 半高）。
+      expect(g.barRadius, kMorphResidentBarRadius);
+      expect(g.barRadius, 28.0);
     });
-    test('封面几何', () {
+    test('封面几何（正圆 42，锚在胶囊内 4/8）', () {
       expect(g.coverLeft, kMorphResidentSideInset);
       expect(g.coverTop, kMorphResidentCoverTop);
-      expect(g.coverTop, 4.0);
+      expect(g.coverTop, 8.0);
       expect(g.coverSize, kMorphResidentCoverSize);
-      expect(g.coverSize, 44.0);
+      expect(g.coverSize, BottomChromeDimens.miniPlayerCoverSize);
+      expect(g.coverSize, 42.0);
       expect(g.coverRadius, kMorphResidentCoverRadius);
-      expect(g.coverRadius, 6.0);
+      // 正圆：半径 = 直径 / 2（旋转圆盘的裁切半径）。
+      expect(g.coverRadius, 21.0);
     });
-    test('内容行与进度几何', () {
+    test('内容行与进度几何（进度 2 + 行上下各 6 + 封面 42 = 56）', () {
       expect(g.rowLeft, kMorphResidentTextLeft);
-      expect(g.rowRight, w - kMorphResidentRowRight);
+      expect(g.rowLeft, kMorphResidentSideInset + 42.0 + 8.0);
+      expect(g.rowRight, resident.width - kMorphResidentRowRight);
+      expect(g.rowTop, kMorphResidentCoverTop);
+      expect(g.rowBottom, kMorphResidentRowVerticalInset);
       expect(g.progressHeight, kPlayerBarProgressLineStroke);
-      expect(g.lyricOpacity, 1.0);
-      expect(g.lyricWidthFactor, 1.0);
+      expect(g.rowOpacity, 1.0);
+      // 高度自洽：行上 6（+ 进度 2 = rowTop 8）+ 封面 42 + 行下 6 = 56。
+      expect(g.rowTop, kPlayerBarProgressLineStroke + g.rowBottom);
+      expect(g.rowTop + g.coverSize + g.rowBottom, g.barHeight);
     });
   });
 
@@ -87,8 +107,9 @@ void main() {
       expect(g.rowLeft, kMorphCapsuleTextLeft);
       expect(g.rowRight, (w - kMorphCapsuleSideInset * 2) - kMorphCapsuleRowRight);
       expect(g.progressHeight, BottomChromeDimens.discDiameter);
-      expect(g.lyricOpacity, 0.0);
-      expect(g.lyricWidthFactor, 0.0);
+      // 胶囊端行上下内缩归零（整条都是进度包边，行盒贴满）。
+      expect(g.rowTop, 0.0);
+      expect(g.rowBottom, 0.0);
     });
   });
 
@@ -100,11 +121,18 @@ void main() {
   test('中点线性插值', () {
     final g = at(0.5);
     expect(g.barHeight, closeTo((kMorphResidentBarHeight + BottomChromeDimens.discDiameter) / 2, 1e-9));
-    expect(g.barRadius, closeTo(BottomChromeDimens.discDiameter / 4, 1e-9));
+    // 圆角也连续：28（stadium）→ 32（圆盘半高）。
+    expect(
+      g.barRadius,
+      closeTo(
+        (kMorphResidentBarRadius + BottomChromeDimens.discDiameter / 2) / 2,
+        1e-9,
+      ),
+    );
     expect(g.coverSize, closeTo((kMorphResidentCoverSize + kMorphCapsuleCoverSize) / 2, 1e-9));
     expect(g.coverLeft, closeTo(3.5, 1e-9));
-    expect(g.coverTop, closeTo(3.5, 1e-9));
-    expect(g.lyricOpacity, 0.5);
+    expect(g.coverTop, closeTo((kMorphResidentCoverTop + kMorphCapsuleCoverInset) / 2, 1e-9));
+    expect(g.rowOpacity, 1.0);
   });
 
   group('收缩圆盘端点（collapse 参数）', () {
@@ -115,14 +143,19 @@ void main() {
       collapse: 1.0,
       dockSide: SecondaryPlayerDockSide.right,
     );
-  MorphBarLayout discAt(double p, {double collapse = 1.0, double angle = 0.0}) =>
-      resolveMorphBarLayout(
-        p: p,
-        residentRect: resident,
-        capsuleRect: disc,
-        capsuleCollapse: collapse,
-        capsuleDiscAngle: angle,
-      );
+  MorphBarLayout discAt(
+    double p, {
+    double collapse = 1.0,
+    double angle = 0.0,
+    double residentRotation = 0.0,
+  }) => resolveMorphBarLayout(
+    p: p,
+    residentRect: resident,
+    capsuleRect: disc,
+    capsuleCollapse: collapse,
+    capsuleDiscAngle: angle,
+    residentCoverRotation: residentRotation,
+  );
 
     test('resolveCapsuleBodyRect：各停靠位的圆盘几何', () {
       expect(disc.width, BottomChromeDimens.discDiameter);
@@ -169,10 +202,27 @@ void main() {
       expect(g.coverRadius, closeTo(28.0, 1e-9));
       expect(g.rowOpacity, 0.0);
       expect(g.coverRotation, 1.25);
-      // p=0（常驻端）行可见、角度归零。
+      // p=0（常驻端）行可见、角度 = 常驻条当前自转相位（缺省 0）。
       final r = discAt(0, angle: 1.25);
       expect(r.rowOpacity, 1.0);
       expect(r.coverRotation, 0.0);
+    });
+
+    test('封面自转相位对齐：起点 = 常驻条当前角，终点 = 冻结圆盘角', () {
+      // 常驻端封面已是自转圆盘（`SpectrumDiscSpin` 共享相位）：起飞首帧若仍归零，
+      // 转着的封面会硬掰回 0 角（观感即"转盘突然定住再起转"）。
+      final start = discAt(0, angle: 1.25, residentRotation: 0.5);
+      expect(start.coverRotation, closeTo(0.5, 1e-9));
+      final end = discAt(1, angle: 1.25, residentRotation: 0.5);
+      expect(end.coverRotation, closeTo(1.25, 1e-9));
+      final mid = discAt(0.5, angle: 1.25, residentRotation: 0.5);
+      expect(mid.coverRotation, closeTo(0.875, 1e-9));
+      // 跨 2π 取**最短弧**：0.2π → 1.9π 实际是向负方向转 0.3π，不是正向 1.7π。
+      final wrapped = discAt(1, angle: 1.9 * math.pi, residentRotation: 0.2 * math.pi);
+      expect(wrapped.coverRotation, closeTo(-0.1 * math.pi, 1e-9));
+      final wrappedMid =
+          discAt(0.5, angle: 1.9 * math.pi, residentRotation: 0.2 * math.pi);
+      expect(wrappedMid.coverRotation, closeTo(0.05 * math.pi, 1e-9));
     });
 
     test('collapse=0 端点与既有胶囊端点逐字节相等（回归保护）', () {
@@ -213,11 +263,12 @@ void main() {
     // navigationRailReservedWidth 是实测回填的全局可变量，测试用常量档）。
     const double railReserve =
         kNavigationRailDefaultWidth + kNavigationRailDividerWidth;
-    // 常驻条端点：body 区从 rail 右缘起、贴屏底（横屏没有底部导航栏）。
+    // 常驻条端点：body 区从 rail 右缘起、贴屏底（横屏没有底部导航栏），
+    // 与竖屏同口径 —— 登记的是浮起胶囊本体（左右各内缩 8、距底 6）。
     final Rect railResident = Rect.fromLTWH(
-      railReserve,
-      lh - kMorphResidentBarHeight,
-      lw - railReserve,
+      railReserve + kMorphResidentSideMargin,
+      lh - kMorphResidentBottomMargin - kMorphResidentBarHeight,
+      lw - railReserve - kMorphResidentSideMargin * 2,
       kMorphResidentBarHeight,
     );
     // 胶囊端点：结算态无底栏（navVisibleAtSettle=false）、内容区让出 rail。
@@ -250,12 +301,12 @@ void main() {
       final g = railAt(0);
       expect(g.t, 0.0);
       expect(g.barLeft, railResident.left);
-      expect(g.barLeft, railReserve);
+      expect(g.barLeft, railReserve + kMorphResidentSideMargin);
       expect(g.barTop, railResident.top);
       expect(g.barWidth, railResident.width);
-      expect(g.barWidth, lw - railReserve);
+      expect(g.barWidth, lw - railReserve - kMorphResidentSideMargin * 2);
       expect(g.barHeight, kMorphResidentBarHeight);
-      expect(g.barRadius, 0.0);
+      expect(g.barRadius, kMorphResidentBarRadius);
       // 内容行恒相对条体盒：左起笔不随条盒左缘漂移（旧式 − barLeft 会推出盒外）。
       expect(g.rowLeft, kMorphResidentTextLeft);
       expect(g.rowRight, railResident.width - kMorphResidentRowRight);

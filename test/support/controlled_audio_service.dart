@@ -85,7 +85,7 @@ class ControlledAudioService {
   }
 
   Future<void> setPlaylist(
-    List<just_audio.UriAudioSource> _, {
+    List<just_audio.AudioSource> _, {
     int startIndex = 0,
     Duration? initialPosition,
   }) {

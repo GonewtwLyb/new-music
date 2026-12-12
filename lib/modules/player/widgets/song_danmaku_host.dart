@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:m3e_core/m3e_core.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,10 +14,14 @@ import '../../../core/danmaku/danmaku_source.dart';
 import '../../../core/danmaku/local_danmaku_store.dart';
 import '../../../core/danmaku/song_barrage_mapper.dart';
 import '../../../core/services/player_frame_driver.dart';
+import '../../../core/source/song_identity.dart';
 import '../../../data/models/song.dart';
+import '../../../data/repositories/player_snapshot_cache.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../providers/player_provider.dart';
+import '../../../providers/song_match_provider.dart';
 import '../../../services/kugou_api/kugou_api_client.dart';
+import '../../../services/kugou_api/kugou_models.dart';
 import '../../../widgets/danmaku/scroll_danmaku_layer.dart';
 import '../comment_compose_sheet.dart';
 
@@ -140,6 +145,10 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
 
   String? _hash;
   int _loadSeq = 0;
+
+  /// 上一次「换源歌曲 → 酷狗弹幕」匹配结果的静默标记（仅调试，不参与 UI）。
+  /// 取值：`kugou` / `kg` / `memory` / `search` / `no-match`；null 表示尚未解析。
+  String? _remoteMatchStatus;
 
   /// 上次尝试加载时时长还未知 —— 挂起等下一次通知补拉，避免空手。
   bool _awaitingDuration = false;
@@ -290,7 +299,7 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
     if (hash != null && _enabled) _load(hash, duration);
   }
 
-  Future<void> _load(String hash, Duration duration) async {
+  Future<void> _load(String songKey, Duration duration) async {
     if (duration <= Duration.zero) {
       // 时长是铺开时间轴的除数，未知时不拉：挂起等 `duration` 到位后的那一次通知，
       // 否则整池弹幕会被挤在 0 附近（而且白耗一次 3 页请求）。
@@ -298,17 +307,25 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
       return;
     }
     final seq = ++_loadSeq;
-    final api = KugouApiClient();
-    final remote = await fetchSongBarragePages(
-      hash: hash,
-      songDuration: duration,
-      fetchPage: (page, pagesize) => api.getSongBarrage(
-        hash: hash,
-        page: page,
-        pagesize: pagesize,
-      ),
-    );
-    final local = await _loadLocal(hash);
+    // 本地弹幕始终按 songKey（酷狗 hash / 换源复合 id）落盘与读取，与发送端一致；
+    // 远端官方弹幕必须用「酷狗 hash」——换源歌曲（网易云/QQ/酷我/咪咕等）在此解析。
+    final remoteHash = await _resolveRemoteHash(_player?.currentSong);
+    if (!mounted || seq != _loadSeq) return;
+
+    List<DanmakuEntry> remote = const [];
+    if (remoteHash != null && remoteHash.isNotEmpty) {
+      final api = KugouApiClient();
+      remote = await fetchSongBarragePages(
+        hash: remoteHash,
+        songDuration: duration,
+        fetchPage: (page, pagesize) => api.getSongBarrage(
+          hash: remoteHash,
+          page: page,
+          pagesize: pagesize,
+        ),
+      );
+    }
+    final local = await _loadLocal(songKey);
     if (!mounted || seq != _loadSeq) return;
 
     final merged = _mergeEntries(remote, local);
@@ -333,6 +350,135 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
       return const [];
     }
   }
+
+  /// 解析用于拉取「酷狗官方弹幕」的 hash。
+  ///
+  /// - 普通酷狗歌曲：`Song.id` 即酷狗 hash，直接用；
+  /// - LX 酷狗（`kg`）：`rawSourceId` 即官方 hash；
+  /// - 网易云/QQ/酷我/咪咕等换源歌曲：先复用匹配记忆，再复用上次搜索落盘的
+  ///   hash，最后才按歌名+歌手搜酷狗同名歌曲定位，
+  ///   要求「标题一致且歌手有交集」才采用，否则视为匹配失败（只显示本地弹幕）；
+  /// - 本地/云盘/无法匹配：返回 null。
+  ///
+  /// 数据来源与 `comments_view.dart` 的 `_resolveForeignPlatform` 一致，但匹配更严格，
+  /// 避免把「错误歌曲」的弹幕盖到当前曲目上。
+  Future<String?> _resolveRemoteHash(Song? song) async {
+    _remoteMatchStatus = null;
+    if (song == null || !song.isOnline) return null;
+    final platform = song.effectivePlatform.toLowerCase();
+    if (platform == 'kugou') {
+      _remoteMatchStatus = 'kugou';
+      return song.id;
+    }
+    if (platform == 'kg') {
+      _remoteMatchStatus = 'kg';
+      return song.rawSourceId;
+    }
+
+    final matchProvider = context.read<SongMatchProvider?>();
+    if (matchProvider == null) {
+      _markNoMatch(song, '匹配服务不可用');
+      return null;
+    }
+    final info = matchProvider.matchedInfo(song.id);
+    if (info != null && info.hash.isNotEmpty) {
+      _remoteMatchStatus = 'memory';
+      _logMatch(song, info.hash);
+      return info.hash;
+    }
+    // 上次搜索定位到的酷狗 hash 已落盘：直接复用，跳过 searchCandidates 搜索。
+    final cachedHash = await _readCachedRemoteHash(song.id);
+    if (cachedHash != null) {
+      _remoteMatchStatus = 'cache';
+      _logMatch(song, cachedHash);
+      return cachedHash;
+    }
+    try {
+      final candidates = await matchProvider.searchCandidates(
+        '${song.title} ${song.artist}',
+      );
+      final best = _pickBestCandidate(candidates, song);
+      if (best != null) {
+        _remoteMatchStatus = 'search';
+        _logMatch(song, best.hash);
+        await _writeCachedRemoteHash(song.id, best.hash);
+        return best.hash;
+      }
+    } catch (_) {
+      // 搜索异常按未匹配处理，静默降级为仅本地弹幕。
+    }
+    _markNoMatch(song, '酷狗无标题/歌手一致的同名歌曲');
+    return null;
+  }
+
+  /// 换源歌曲「解析出的酷狗 hash」的持久化 bucket。
+  ///
+  /// 搜索候选是这里最贵的一步（一次网络搜索 + 逐个比对），且结果对同一首歌
+  /// 不会变化，落盘后冷启动可直接命中；与评论共用 [PlayerSnapshotCache]。
+  static const String _hashCacheBucket = 'danmaku_hash';
+
+  Future<String?> _readCachedRemoteHash(String songId) async {
+    final snapshot =
+        await PlayerSnapshotCache.instance.read(_hashCacheBucket, songId);
+    final hash = (snapshot?['hash'] ?? '').toString().trim();
+    return hash.isEmpty ? null : hash;
+  }
+
+  Future<void> _writeCachedRemoteHash(String songId, String hash) async {
+    if (songId.isEmpty || hash.isEmpty) return;
+    await PlayerSnapshotCache.instance.write(_hashCacheBucket, songId, {
+      'v': 1,
+      'hash': hash,
+    });
+  }
+
+  /// 静默记录「未匹配到酷狗弹幕」，便于排查（仅 debug 构建输出）。
+  void _markNoMatch(Song song, String reason) {
+    _remoteMatchStatus = 'no-match';
+    if (kDebugMode) {
+      debugPrint(
+        '[danmaku] 换源未匹配酷狗弹幕：${song.title} - ${song.artist}（$reason）',
+      );
+    }
+  }
+
+  void _logMatch(Song song, String hash) {
+    if (kDebugMode) {
+      debugPrint(
+        '[danmaku] 换源匹配酷狗弹幕：${song.title} - ${song.artist} → $hash',
+      );
+    }
+  }
+
+  /// 只读的匹配状态标记（调试/排查用）：见 [_remoteMatchStatus]。
+  String? get danmakuMatchStatus => _remoteMatchStatus;
+
+  /// 从搜索结果中挑选候选：**要求标题一致且歌手有交集**，否则返回 null。
+  /// 比 `comments_view` 的模糊兜底更严格，避免匹配到错误歌曲的弹幕。
+  KugouSongDetail? _pickBestCandidate(
+    List<KugouSongDetail> candidates,
+    Song song,
+  ) {
+    final title = _normalizeName(song.title);
+    if (title.isEmpty) return null;
+    final artist = _normalizeName(song.artist);
+    for (final candidate in candidates) {
+      if (_normalizeName(candidate.songName) != title) continue;
+      final candidateArtist = _normalizeName(candidate.artistName ?? '');
+      // 原曲歌手为空时无法校验，按标题一致放行；否则要求歌手有交集。
+      final artistOk = artist.isEmpty ||
+          (candidateArtist.isNotEmpty &&
+              (candidateArtist.contains(artist) ||
+                  artist.contains(candidateArtist)));
+      if (artistOk) return candidate;
+    }
+    return null;
+  }
+
+  static String _normalizeName(String input) => input
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll(RegExp(r'[（）()\[\]【】]'), '');
 
   /// 本地弹幕优先于远端（同 id 只留本地那条，避免自己发的重复出现两次）。
   List<DanmakuEntry> _mergeEntries(List<DanmakuEntry> remote, List<DanmakuEntry> local) {

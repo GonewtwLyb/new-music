@@ -11,6 +11,7 @@ import '../../core/source/song_identity.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_toast.dart';
 import '../../data/models/song.dart';
+import '../../data/repositories/player_snapshot_cache.dart';
 import '../../services/kugou_api/comment_delete.dart';
 import '../../services/kugou_api/comment_reply_target.dart';
 import '../../services/kugou_api/comment_send_result.dart';
@@ -179,6 +180,15 @@ class _CommentsViewState extends State<CommentsView> {
   bool _isLoadingMore = false;
   String? _error;
 
+  /// 评论首屏快照的缓存桶。
+  static const String _commentCacheBucket = 'comment_cache';
+
+  /// 快照节流窗口：命中后 10 分钟内不再重复请求（下拉刷新会绕过）。
+  static const Duration _commentCacheTtl = Duration(minutes: 10);
+
+  /// 最近一次读取/写入快照的时间（epoch 毫秒）；0 表示本次会话没有可用快照。
+  int _cacheTs = 0;
+
   /// 评论区 id，「最热」接口必需，只能从 /comment/music 的响应里取。
   String _childrenId = '';
 
@@ -291,6 +301,71 @@ class _CommentsViewState extends State<CommentsView> {
           (widget.song?.isCloud ?? false)) &&
       _resolvedHash == null;
 
+  // ---- 评论首屏快照 ----
+  // 先渲染上一次的快照（秒开），再在后台刷新。快照 key 用歌曲 id（在线歌曲
+  // 即酷狗 hash），本地/无 id 的兜底用「标题|歌手」，避免不同歌曲串数据。
+
+  String get _cacheKey {
+    final song = widget.song;
+    final id = song?.id ?? '';
+    if (id.isNotEmpty) return id;
+    if (song != null) return '${song.title}|${song.artist}';
+    return widget.songHash;
+  }
+
+  /// 快照是否仍在 10 分钟节流窗口内（窗口外要静默刷新）。
+  bool get _cacheFresh {
+    if (_cacheTs <= 0) return false;
+    final ts = DateTime.fromMillisecondsSinceEpoch(_cacheTs);
+    return DateTime.now().difference(ts) < _commentCacheTtl;
+  }
+
+  /// 用快照填充列表；返回 false 表示快照结构不可用（当作未命中）。
+  ///
+  /// 刻意**不**触碰 `_isLoadingMore`/楼层状态：快照只覆盖第 1 页与最热，
+  /// 楼层回复与翻页进度仍由网络结果决定。
+  bool _applyCommentSnapshot(Map<String, dynamic> snapshot) {
+    final rawComments = snapshot['comments'];
+    if (rawComments is! List) return false;
+    List<KugouComment> parseList(dynamic raw) => [
+          if (raw is List)
+            for (final e in raw)
+              if (e is Map) KugouComment.fromJson(e.cast<String, dynamic>()),
+        ];
+    final comments = parseList(rawComments);
+    final hot = parseList(snapshot['hot']);
+    final top = parseList(snapshot['top']);
+    final hash = (snapshot['hash'] ?? '').toString();
+    final childrenId = (snapshot['childrenId'] ?? '').toString();
+    final rawTs = snapshot['ts'];
+    _cacheTs = rawTs is num ? rawTs.toInt() : 0;
+
+    setState(() {
+      // 命中快照即视为「已加载完成」：不等网络、不显示整页 loading 与错误页。
+      _isLoading = false;
+      _error = null;
+      // 复用快照里的 hash，[_resolveForeignPlatform] 因此不会再走一次搜索。
+      if (hash.isNotEmpty) _resolvedHash = hash;
+      if (childrenId.isNotEmpty) _childrenId = childrenId;
+      if (comments.isNotEmpty) {
+        _recentList
+          ..clear()
+          ..addAll(comments);
+        _recentPage = 1;
+        _recentHasMore = comments.length >= 20;
+      }
+      if (hot.isNotEmpty) _hotComments = hot;
+      if (top.isNotEmpty) {
+        _toplikedList
+          ..clear()
+          ..addAll(top);
+        _toplikedPage = 1;
+        _toplikedHasMore = top.length >= 20;
+      }
+    });
+    return true;
+  }
+
   /// 非酷狗平台的换源歌曲在酷狗曲库里找不到同名歌曲时为 true，
   /// 界面提示「该平台暂不提供评论」。
   bool _isForeignUnavailable = false;
@@ -324,6 +399,9 @@ class _CommentsViewState extends State<CommentsView> {
     _isForeignMatchedBySearch = false;
     final song = widget.song;
     if (song == null) return;
+    // 已有生效 hash（上次解析或评论快照带回）时直接复用，
+    // 不再重复走一次 matchProvider.searchCandidates 的搜索。
+    if ((_resolvedHash ?? '').isNotEmpty) return;
     if (_isLxKugouSong) {
       _resolvedHash = song.rawSourceId;
       _resolvedAlbumAudioId = null;
@@ -411,9 +489,8 @@ class _CommentsViewState extends State<CommentsView> {
     _scrollController = widget.scrollController ?? ScrollController();
     _scrollController.addListener(_onScroll);
     _resolveLocalMatch();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _resolveForeignPlatform();
-      if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // 换源/本地歌曲的 hash 解析挪进 [_fetchComments]：命中快照时连同解析一起跳过。
       _fetchComments();
     });
   }
@@ -433,6 +510,7 @@ class _CommentsViewState extends State<CommentsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.songHash != widget.songHash) {
       _resolveLocalMatch();
+      _cacheTs = 0;
       _childrenId = '';
       _toplikedList.clear();
       _toplikedPage = 1;
@@ -457,59 +535,124 @@ class _CommentsViewState extends State<CommentsView> {
   }
 
   Future<void> _fetchComments({bool silent = false}) async {
-    if (_effectiveHash.isEmpty) return;
-    // 非酷狗平台且未找到酷狗同名歌曲：没有可拉取的评论线程。
+    // 1) 快照优先：命中即先渲染（秒开），不等换源 hash 解析与网络。
+    final cacheKey = _cacheKey;
+    var cacheHit = false;
+    final snapshot =
+        await PlayerSnapshotCache.instance.read(_commentCacheBucket, cacheKey);
+    if (!mounted) return;
+    if (snapshot != null) {
+      cacheHit = _applyCommentSnapshot(snapshot);
+      // 节流：10 分钟内不再请求/解析；下拉刷新（silent:true）强制走网络。
+      if (cacheHit && !silent && _cacheFresh) return;
+    }
+
+    // 非酷狗平台且已确认找不到酷狗同名歌曲：没有可拉取的评论线程，不再重试。
     if (_isForeignUnavailable) return;
 
-    if (!silent) {
+    // 2) 换源/本地歌曲定位：快照已带回 hash 时 [_resolveForeignPlatform] 直接复用。
+    await _resolveForeignPlatform();
+    if (!mounted) return;
+    if (_effectiveHash.isEmpty || _isForeignUnavailable) return;
+
+    // 有快照时不清空列表、不显示整页 loading —— 后台刷新的成败都不该打断阅读。
+    if (!silent && !cacheHit) {
       setState(() {
         _isLoading = true;
         _error = null;
       });
     }
 
+    final fetchedHash = _effectiveHash;
     final kugouProvider = context.read<KugouProvider>();
     final result = await kugouProvider.getComments(
-      _effectiveHash,
+      fetchedHash,
       albumAudioId: _effectiveAlbumAudioId,
       page: 1,
     );
+    if (!mounted) return;
 
-    // 静默刷新失败（拿不到数据）时保留现有列表，不切错误页
-    if (silent && result == null) return;
+    // 静默刷新 / 后台刷新失败（拿不到数据）时保留现有列表，不切错误页
+    if (result == null && (silent || cacheHit)) return;
+
+    if (result == null) {
+      setState(() {
+        _isLoading = false;
+        _error = kugouProvider.error ?? '获取评论失败';
+      });
+      return;
+    }
 
     // 这一次 /comment/music 请求同时提供两样只有它才有的东西：歌手评论/精彩评论，
     // 以及「最热」接口必需的评论区 id。
-    _childrenId = result?.childrenId ?? '';
+    final childrenId = result.childrenId;
+    _childrenId = childrenId;
 
-    if (mounted) {
-      setState(() {
-        _isLoading = false;
-        // 时间排序（最新/最早）的主列表：cmtlist 第一页
-        if (result != null) {
-          _recentList
-            ..clear()
-            ..addAll(result.comments);
-          _recentPage = 1;
-          _recentHasMore = result.comments.length >= 20;
-          _hotComments = result.hotComments;
+    var topComments = const <KugouComment>[];
+    setState(() {
+      _isLoading = false;
+      _error = null;
+      // 时间排序（最新/最早）的主列表：cmtlist 第一页
+      _recentList
+        ..clear()
+        ..addAll(result.comments);
+      _recentPage = 1;
+      _recentHasMore = result.comments.length >= 20;
+      _hotComments = result.hotComments;
+    });
+
+    if (childrenId.isNotEmpty) {
+      // 「最热」主列表独立拉取：两个数据源各自缓存，切换排序零请求零等待
+      final hot = await KugouApiClient().getToplikedComments(
+        childrenId,
+        page: 1,
+      );
+      if (hot != null) {
+        topComments = sortCommentsByHotness(hot.comments);
+        if (mounted) {
+          setState(() {
+            _toplikedList
+              ..clear()
+              ..addAll(topComments);
+            _toplikedPage = 1;
+            _toplikedHasMore = topComments.length >= 20;
+          });
         }
-        _error = result == null ? kugouProvider.error : kugouProvider.error;
-      });
+      }
     }
-    if (result == null || _childrenId.isEmpty) return;
 
-    // 「最热」主列表独立拉取：两个数据源各自缓存，切换排序零请求零等待
-    final hot = await KugouApiClient().getToplikedComments(_childrenId, page: 1);
-    if (mounted && hot != null) {
-      setState(() {
-        _toplikedList
-          ..clear()
-          ..addAll(sortCommentsByHotness(hot.comments));
-        _toplikedPage = 1;
-        _toplikedHasMore = hot.comments.length >= 20;
-      });
-    }
+    // 3) 回写快照：只存第 1 页 + 最热 + 歌手评论（楼层回复与翻页不缓存）。
+    await _writeCommentSnapshot(
+      cacheKey: cacheKey,
+      fetchedHash: fetchedHash,
+      childrenId: childrenId,
+      comments: result.comments,
+      hot: result.hotComments,
+      top: topComments,
+    );
+  }
+
+  /// 写入评论首屏快照（落盘失败静默，由 [PlayerSnapshotCache] 内部兜底）。
+  Future<void> _writeCommentSnapshot({
+    required String cacheKey,
+    required String fetchedHash,
+    required String childrenId,
+    required List<KugouComment> comments,
+    required List<KugouComment> hot,
+    required List<KugouComment> top,
+  }) async {
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    await PlayerSnapshotCache.instance.write(_commentCacheBucket, cacheKey, {
+      'v': 1,
+      'ts': ts,
+      'hash': fetchedHash,
+      'childrenId': childrenId,
+      'comments': comments.map((e) => e.toJson()).toList(),
+      'hot': hot.map((e) => e.toJson()).toList(),
+      'top': top.map((e) => e.toJson()).toList(),
+    });
+    // 刚写过的快照立即进入节流窗口；期间若已切歌则不能污染新歌的时间戳。
+    if (mounted && cacheKey == _cacheKey) _cacheTs = ts;
   }
 
   Future<void> _loadMore() async {

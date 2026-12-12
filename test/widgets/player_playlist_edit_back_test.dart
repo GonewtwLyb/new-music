@@ -28,7 +28,7 @@ import '../support/controlled_audio_service.dart';
 class _ImmediateAudioService extends ControlledAudioService {
   @override
   Future<void> setPlaylist(
-    List<just_audio.UriAudioSource> sources, {
+    List<just_audio.AudioSource> sources, {
     int startIndex = 0,
     Duration? initialPosition,
   }) async {}

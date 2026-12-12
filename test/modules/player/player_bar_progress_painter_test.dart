@@ -288,8 +288,10 @@ void main() {
           resolveBarProgressGeometry(
             size: size,
             formT: t,
-            // 与消费方同源：cornerRadius = lerp(0, discDiameter / 2)
-            cornerRadius: 32.0 * t,
+            // 与消费方同源：cornerRadius = layout.barRadius
+            // = lerp(kMorphResidentBarRadius(28), discDiameter / 2(32), t)。
+            cornerRadius: kMorphResidentBarRadius +
+                (32.0 - kMorphResidentBarRadius) * t,
             progress: 0.5,
             gapSize: kPlayerBarProgressLineGap,
           ),

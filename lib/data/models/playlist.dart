@@ -6,6 +6,8 @@ class Playlist {
   final String? description;
   final String? artworkUri;
   final int songCount;
+  /// 歌单播放次数（平台接口提供时才非 0，用于详情页展示）。
+  final int playCount;
   final String? creator;
   final List<Song> songs;
   final bool isLocal;
@@ -31,6 +33,7 @@ class Playlist {
     this.description,
     this.artworkUri,
     required this.songCount,
+    this.playCount = 0,
     this.creator,
     required this.songs,
     this.isLocal = false,
@@ -50,6 +53,7 @@ class Playlist {
       description: json['description'] as String?,
       artworkUri: json['artworkUri'] as String?,
       songCount: (json['songCount'] as num).toInt(),
+      playCount: (json['playCount'] as num?)?.toInt() ?? 0,
       creator: json['creator'] as String?,
       songs: (json['songs'] as List<dynamic>)
           .map((e) => Song.fromJson(e as Map<String, dynamic>))
@@ -66,6 +70,7 @@ class Playlist {
       'description': description,
       'artworkUri': artworkUri,
       'songCount': songCount,
+      'playCount': playCount,
       'creator': creator,
       'songs': songs.map((e) => e.toJson()).toList(),
       'isLocal': isLocal,
@@ -83,6 +88,7 @@ class Playlist {
     String? description,
     String? artworkUri,
     int? songCount,
+    int? playCount,
     String? creator,
     List<Song>? songs,
     bool? isLocal,
@@ -100,6 +106,7 @@ class Playlist {
       description: description ?? this.description,
       artworkUri: artworkUri ?? this.artworkUri,
       songCount: songCount ?? this.songCount,
+      playCount: playCount ?? this.playCount,
       creator: creator ?? this.creator,
       songs: songs ?? this.songs,
       isLocal: isLocal ?? this.isLocal,

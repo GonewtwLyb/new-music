@@ -90,14 +90,13 @@ const List<TabItem> kOptionalTabs = [
   if (kTvBuild) TabItem(id: 'settings', label: '设置', pinnedTitle: true),
 ];
 
-/// 换源模式默认底栏（顺序即显示顺序）：发现、歌单、搜索、我的。
+/// 换源模式默认底栏（顺序即显示顺序）：发现、排行榜、封面流、我的。
 ///
-/// 换源模式的主路径是「搜索/歌单 → 播放」，因此默认只保留这四个入口；
-/// 其余 Tab（收藏、LaunchPad、本地音乐等）仍可在「主页管理」里手动开启。
+/// 默认只保留这四个入口；搜索等其余 Tab 仍可在「主页管理」里手动开启。
 const List<String> kScriptDefaultTabIds = [
   'discover',
-  'playlists',
-  'search',
+  'charts',
+  'coverflow',
   'user',
 ];
 
@@ -174,7 +173,7 @@ class TabConfigProvider extends ChangeNotifier {
   bool isTabAvailable(TabItem tab) => isTabAvailableIn(tab, _mode);
 
   /// 当前模式下「默认可见」的 Tab。
-  /// 酷狗模式沿用 [kDefaultTabs]；换源模式固定为「发现、歌单、搜索、我的」。
+  /// 酷狗模式沿用 [kDefaultTabs]；换源模式固定为「发现、排行榜、封面流、我的」。
   bool _defaultVisible(TabItem tab) {
     if (_mode == SourceMode.script) {
       return kScriptDefaultTabIds.contains(tab.id);
@@ -204,9 +203,9 @@ class TabConfigProvider extends ChangeNotifier {
       };
 
   /// 换源模式底栏布局版本。
-  static const int _scriptTabLayoutVersion = 1;
+  static const int _scriptTabLayoutVersion = 3;
 
-  /// 换源模式旧布局一次性迁移为「发现、歌单、搜索、我的」。
+  /// 换源模式旧布局一次性迁移为「发现、排行榜、封面流、我的」。
   ///
   /// 只在首次进入换源模式时执行，之后用户的自定义布局会被尊重。
   /// 返回 true 表示已迁移并完成持久化，调用方无需再读旧配置。

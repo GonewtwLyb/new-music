@@ -1,6 +1,7 @@
 package com.md3music.md3music
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
@@ -249,9 +250,14 @@ class MD3MusicMediaSessionService : MediaSessionService(), AudioPlayer.ActiveMed
             // 按机型选择：非 Flyme 机型直接原样透传 Callback，语义与 media3 默认 Provider
             // 完全一致（只多了上面那行小图标），绝不包装/改写通知对象。
             if (!FlymeLyricBridge.isSupported()) {
-                return delegate.createNotification(
+                val result = delegate.createNotification(
                     mediaSession, customLayout, actionFactory, onNotificationChangedCallback
                 )
+                // 让媒体通知（1001）充当分组摘要，保活通知（1002）折叠其下，避免 MIUI
+                // 把前台服务保活通知单独显示成一行。
+                result.notification.flags =
+                    result.notification.flags or Notification.FLAG_GROUP_SUMMARY
+                return result
             }
             // fork 的 MediaNotificationManager 会把这个 Callback 直接交给 delegate，
             // 封面图异步加载完成后它会被触发并绕过本包装层直接重发通知（见
@@ -261,12 +267,18 @@ class MD3MusicMediaSessionService : MediaSessionService(), AudioPlayer.ActiveMed
                 // 只贴歌词、不缓存：这条路径受 Media3 序列号守卫约束，对象可能被丢弃。
                 // 若在此 attach()，会缓存一个 Media3 已经扔掉的旧 Notification，
                 // 之后每句歌词都把它重发出来 —— 状态栏翻回上一首且永不自愈。
+                // artwork/歌词刷新路径同样补上组摘要标记，避免分组退化成系统自动摘要。
+                mediaNotification.notification.flags =
+                    mediaNotification.notification.flags or Notification.FLAG_GROUP_SUMMARY
                 FlymeLyricBridge.decorateOnly(mediaNotification.notification)
                 onNotificationChangedCallback.onNotificationChanged(mediaNotification)
             }
             val result = delegate.createNotification(
                 mediaSession, customLayout, actionFactory, wrapped
             )
+            // 让媒体通知（1001）充当分组摘要，保活通知（1002）折叠其下。
+            result.notification.flags =
+                result.notification.flags or Notification.FLAG_GROUP_SUMMARY
             FlymeLyricBridge.attach(context, result.notificationId, result.notification)
             return result
         }

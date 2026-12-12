@@ -22,6 +22,7 @@ import 'package:provider/provider.dart';
 import '../../core/services/desktop_lyric_service.dart'
     show parseLyricOffMainThread;
 import '../../core/utils/local_lyric_loader.dart';
+import '../../core/source/song_identity.dart';
 import '../../data/models/song.dart';
 import '../../data/repositories/song_match_repository.dart';
 import '../../providers/favorites_provider.dart';
@@ -29,12 +30,15 @@ import '../../providers/kugou_provider.dart';
 import '../../providers/local_favorites_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../providers/song_match_provider.dart';
+import '../../services/netease/netease_account_service.dart';
+import '../user/netease_login_sheet.dart';
 import '../../widgets/apple_lyrics/models/lyric_line.dart';
 import '../../widgets/apple_lyrics/utils/lyric_credit_filter.dart';
 import '../../widgets/player_artwork_image.dart';
 import '../../widgets/player_playlist_view.dart';
 import '../../widgets/player_seek_bar.dart';
 import 'comments_view.dart';
+import 'player_cover_morph_layer.dart';
 import 'playback_center_sheet.dart';
 import 'sleep_timer_sheet.dart';
 import 'song_info_page.dart';
@@ -326,45 +330,58 @@ class _NeteaseStyleFullPlayerState extends State<NeteaseStyleFullPlayer>
     return context.watch<LocalFavoritesProvider>().isFavorite(song.id);
   }
 
-  void _toggleFavorite(BuildContext context, Song song) {
-    if (song.isOnline) {
-      context.read<FavoritesProvider>().toggleFavorite(song);
-    } else {
+  Future<void> _toggleFavorite(Song song) async {
+    if (!song.isOnline) {
       context.read<LocalFavoritesProvider>().toggleFavorite(song.id);
+      return;
     }
+    // 网易云平台歌曲：收藏落进网易云账号的「我喜欢的音乐」，需先登录网易云。
+    if (song.effectivePlatform == 'netease' &&
+        !NeteaseAccountService.instance.isLoggedIn) {
+      final ok = await showNeteaseLoginSheet(context);
+      if (!ok || !mounted) return;
+    }
+    if (!mounted) return;
+    await context.read<FavoritesProvider>().toggleFavorite(song);
   }
 
   Widget _buildBackground(Song song) {
     final artwork = song.artworkUri;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (artwork != null && artwork.isNotEmpty)
-          ImageFiltered(
-            imageFilter: ui.ImageFilter.blur(
-              sigmaX: 42,
-              sigmaY: 42,
-              tileMode: TileMode.decal,
-            ),
-            child: PlayerArtworkImage(artworkUri: artwork, isFill: true),
-          )
-        else
-          const ColoredBox(color: Color(0xFF1C1C1E)),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: 0.28),
-                Colors.black.withValues(alpha: 0.72),
-                Colors.black.withValues(alpha: 0.9),
-              ],
-              stops: const [0.0, 0.55, 1.0],
+    // 背景整棵子树（含全屏高斯模糊）在转场 / 唱片旋转期间稳定不变，用
+    // RepaintBoundary 缓存成独立图层：转场逐帧重建与唱片逐帧旋转都不会让
+    // 42dp 的全屏模糊重新栅格化，这是"进入卡顿 / 掉帧"的主因。sigma 从 42
+    // 降到 30，观感几乎无损，模糊开销显著下降。
+    return RepaintBoundary(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (artwork != null && artwork.isNotEmpty)
+            ImageFiltered(
+              imageFilter: ui.ImageFilter.blur(
+                sigmaX: 30,
+                sigmaY: 30,
+                tileMode: TileMode.decal,
+              ),
+              child: PlayerArtworkImage(artworkUri: artwork, isFill: true),
+            )
+          else
+            const ColoredBox(color: Color(0xFF1C1C1E)),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.black.withValues(alpha: 0.28),
+                  Colors.black.withValues(alpha: 0.72),
+                  Colors.black.withValues(alpha: 0.9),
+                ],
+                stops: const [0.0, 0.55, 1.0],
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -436,41 +453,61 @@ class _NeteaseStyleFullPlayerState extends State<NeteaseStyleFullPlayer>
             child: SizedBox(
               width: size,
               height: size,
-              child: Stack(
-                clipBehavior: Clip.none,
-                alignment: Alignment.center,
-                children: [
-                  // 黑胶唱片（播放时旋转）
-                  AnimatedBuilder(
-                    animation: _discSpin,
-                    child: _buildVinyl(context, song, size),
-                    builder: (context, child) => Transform.rotate(
-                      angle: _discSpin.value * 2 * math.pi,
-                      child: child,
+              // 唱片盒接入封面形变登记簿：展开 / 收起时小封面从迷你条飞到
+              // 唱片中心（或反向飞回），不再"整页淡入 + 封面另起"。
+              // 可见封面是盒内 0.56 大小的圆形专辑图，故终点单侧内缩
+              // (1-0.56)/2 = 0.22，形变层据此把终点收到那个正圆上。
+              child: PlayerCoverSlot(
+                songId: song.id,
+                artworkUri: song.artworkUri,
+                fallbackFilePath: song.localPath,
+                iconSize: 48,
+                placeholderColor: const Color(0xFF2A2A2A),
+                shadowColor: Colors.black,
+                // 歌词页没有可见封面，转场不接管（避免收起时飞出幻影封面）。
+                eligible: () => !_showLyrics,
+                settledScale: 1.0,
+                settledAnchor: Alignment.center,
+                settledInsetRatio: 0.22,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    // 黑胶唱片（播放时旋转）。整张唱片用 RepaintBoundary 缓存成
+                    // 图层后只做旋转变换，逐帧旋转不再重新栅格化唱片内容。
+                    AnimatedBuilder(
+                      animation: _discSpin,
+                      child: RepaintBoundary(
+                        child: _buildVinyl(context, song, size),
+                      ),
+                      builder: (context, child) => Transform.rotate(
+                        angle: _discSpin.value * 2 * math.pi,
+                        child: child,
+                      ),
                     ),
-                  ),
-                  // 唱针
-                  Positioned(
-                    top: -size * 0.08,
-                    right: -size * 0.05,
-                    child: AnimatedBuilder(
-                      animation: _tonearm,
-                      builder: (context, _) {
-                        // 暂停时抬起（正角度外撇），播放时落下贴住唱片
-                        final angle = 0.62 - 0.34 * _tonearm.value;
-                        return Transform.rotate(
-                          alignment: Alignment.topRight,
-                          angle: angle,
-                          child: SizedBox(
-                            width: size * 0.36,
-                            height: size * 0.54,
-                            child: CustomPaint(painter: _TonearmPainter()),
-                          ),
-                        );
-                      },
+                    // 唱针
+                    Positioned(
+                      top: -size * 0.08,
+                      right: -size * 0.05,
+                      child: AnimatedBuilder(
+                        animation: _tonearm,
+                        builder: (context, _) {
+                          // 暂停时抬起（正角度外撇），播放时落下贴住唱片
+                          final angle = 0.62 - 0.34 * _tonearm.value;
+                          return Transform.rotate(
+                            alignment: Alignment.topRight,
+                            angle: angle,
+                            child: SizedBox(
+                              width: size * 0.36,
+                              height: size * 0.54,
+                              child: CustomPaint(painter: _TonearmPainter()),
+                            ),
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           );
@@ -635,7 +672,7 @@ class _NeteaseStyleFullPlayerState extends State<NeteaseStyleFullPlayer>
                 color: isFavorite ? const Color(0xFFFF4D4F) : Colors.white70,
                 size: 24,
               ),
-              onPressed: () => _toggleFavorite(context, song),
+              onPressed: () => _toggleFavorite(song),
             ),
             IconButton(
               tooltip: '评论',

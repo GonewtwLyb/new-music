@@ -1,3 +1,5 @@
+import 'dart:async' show Zone;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart' as services;
@@ -5,6 +7,7 @@ import 'package:just_audio/just_audio.dart' as just_audio;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:md3music/core/services/desktop_lyric_service.dart';
 import 'package:md3music/data/models/song.dart';
 import 'package:md3music/data/repositories/history_repository.dart';
 import 'package:md3music/providers/player_provider.dart';
@@ -13,6 +16,16 @@ import 'package:md3music/widgets/player_playlist_view.dart';
 import '../support/controlled_audio_service.dart';
 
 /// 队列面板的编辑 / 删除 / 排序：与歌单详情页同一套模型。
+///
+/// 在 FakeAsync 时区**外**预热桌面歌词单例：其构造器会启动 5s 周期巡检
+/// Timer（`_startNativeSyncProbe`），若在某个用例的 FakeAsync 区内首次被
+/// 构造，该用例收尾就会报「A Timer is still pending」。本文件的排序用例首次
+/// 经 `_pushNotification` 读取 `DesktopLyricService.instance.enabled` 触发构造，
+/// 故把首次构造挪到根 Zone（真实 Timer 不参与用例收尾的 pending 检查）。
+void _prewarmDesktopLyricServiceOutsideFakeAsync() {
+  Zone.root.run<void>(() => DesktopLyricService.instance);
+}
+
 void main() {
   Song song(String id, String title, {int seconds = 60}) => Song(
     id: id,
@@ -201,6 +214,7 @@ void main() {
   });
 
   testWidgets('按标题排序会真实重排队列', (tester) async {
+    _prewarmDesktopLyricServiceOutsideFakeAsync();
     final (player, audio) = await createPlayer(tester);
     try {
       await player.playPlaylist([
@@ -352,7 +366,7 @@ void main() {
 class _ImmediateAudioService extends ControlledAudioService {
   @override
   Future<void> setPlaylist(
-    List<just_audio.UriAudioSource> sources, {
+    List<just_audio.AudioSource> sources, {
     int startIndex = 0,
     Duration? initialPosition,
   }) async {}

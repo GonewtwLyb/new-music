@@ -959,9 +959,23 @@ class MainActivity : FlutterActivity() {
                             startForegroundService(intent)
                         } catch (e: Exception) {
                             // 阶段6修复：App 转后台（导航等夺焦点）时后台启动前台服务会被系统
-                            // 拒绝（ForegroundServiceStartNotAllowedException）。吞掉避免崩溃，
-                            // 媒体通知由 media3 会话承载，保活服务稍后回到前台再恢复。
+                            // 拒绝（ForegroundServiceStartNotAllowedException）。吞掉避免崩溃。
                             Log.w("MainActivity", "startForegroundService rejected: ${e.javaClass.simpleName}: ${e.message}")
+                            // 后台播放保活兜底：播放中本 App 进程已持有常驻前台服务
+                            // （AudioPlaybackService 播放期间不退出前台），此时后台
+                            // startService 是允许的——退化为普通 startService 把本次
+                            // 通知/播放态更新送达，服务端继续维护前台常驻与 WakeLock，
+                            // 避免「后台放着放着被冻结 → 停播」。
+                            if (call.argument<Boolean>("isPlaying") == true) {
+                                try {
+                                    startService(intent)
+                                } catch (t: Throwable) {
+                                    Log.w(
+                                        "MainActivity",
+                                        "startService fallback rejected: ${t.javaClass.simpleName}: ${t.message}"
+                                    )
+                                }
+                            }
                             // MD3Music fork（方案A·封面兜底）：服务启动被拒时媒体通知由
                             // media3 会话承载（不受影响），但封面注入依赖本服务前台启动——
                             // 直接调 AudioPlaybackService.injectCover 兜底注入封面到媒体3会话。

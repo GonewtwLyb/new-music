@@ -223,7 +223,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('左右内边距随进度源插值，进度条保持满宽', (WidgetTester tester) async {
+  testWidgets('左右内边距随进度源插值（叠加悬浮留白），进度条随胶囊本体满宽', (WidgetTester tester) async {
     tester.view.devicePixelRatio = 1.0;
     tester.view.physicalSize = const Size(400, 869);
     addTearDown(tester.view.reset);
@@ -239,7 +239,17 @@ void main() {
     );
     await tester.pumpAndSettle();
     final double barWidth = tester.getSize(find.byType(MiniPlayer)).width;
-    final double coverLeft0 = tester.getTopLeft(find.byType(SmartArtworkImage)).dx;
+    // 量封面的 **ClipOval 容器**（旋转层外层），而不是 SmartArtworkImage 本体：
+    // 封面现在是缓慢自转的圆盘，`getTopLeft` 取的是局部原点经旋转后的坐标，
+    // 会把 42×42 左上角随角度位移算进来（静止时也可能偏 1~2dp）；ClipOval 不在
+    // 旋转层内，其左缘才是真实布局位置（悬浮留白 8 + 内容行内边距）。
+    final Finder coverBox = find
+        .ancestor(
+          of: find.byType(SmartArtworkImage),
+          matching: find.byType(ClipOval),
+        )
+        .first;
+    final double coverLeft0 = tester.getTopLeft(coverBox).dx;
     // 进度条已从 M3ELinearProgressIndicator 换成同一 painter 的 formT=0 形态
     // （顶置直线），按 key 定位其 CustomPaint 盒子。
     final Finder progressFinder =
@@ -248,16 +258,18 @@ void main() {
 
     controller.value = 1.0;
     await tester.pump();
-    final double coverLeft1 = tester.getTopLeft(find.byType(SmartArtworkImage)).dx;
+    final double coverLeft1 = tester.getTopLeft(coverBox).dx;
     final double progressWidth1 = tester.getSize(progressFinder).width;
 
-    expect(coverLeft0, closeTo(4.0, 0.01), reason: '底栏在场时走基础内边距');
-    expect(coverLeft1, closeTo(15.0, 0.01), reason: '让位后按圆角反解值加宽');
-    expect(progressWidth0, closeTo(barWidth, 0.01));
+    // 封面左缘 = 悬浮留白（8）+ 内容行左右内边距（底栏在场 4 / 让位后 15）。
+    expect(coverLeft0, closeTo(12.0, 0.01), reason: '底栏在场时走基础内边距 8 + 4');
+    expect(coverLeft1, closeTo(23.0, 0.01), reason: '让位后按圆角反解值 8 + 15 加宽');
+    // 进度线裁在胶囊本体内：宽度 = 整条宽 − 两侧悬浮留白，不随行内边距变化。
+    expect(progressWidth0, closeTo(barWidth - 16.0, 0.01));
     expect(
       progressWidth1,
-      closeTo(barWidth, 0.01),
-      reason: '左右留白只加在内容行上，进度条必须保持满宽',
+      closeTo(barWidth - 16.0, 0.01),
+      reason: '左右内边距只加在内容行上，进度线随胶囊本体满宽',
     );
     expect(tester.takeException(), isNull);
   });

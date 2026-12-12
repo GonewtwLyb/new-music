@@ -10,17 +10,16 @@ import '../../core/layout/bottom_chrome_dimens.dart';
 import '../../core/layout/bottom_chrome_scope.dart';
 import '../../core/layout/bottom_chrome_sink.dart';
 import '../../core/layout/display_space.dart';
-import '../../core/layout/responsive_layout.dart';
 import '../../core/layout/tv_player_bar_focus_bridge.dart';
 import '../../core/layout/ui_density.dart';
-import '../../core/source/source_manager.dart';
-import '../../core/theme/app_dimens.dart';
+import '../../core/services/spectrum_disc_spin.dart';
 import '../../core/theme/motion_constants.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../data/repositories/settings_repository.dart';
 import '../../providers/player_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../../providers/car_mode_provider.dart';
+import '../../widgets/player_playlist_view.dart';
 import '../../widgets/smart_artwork_image.dart';
 import '../../widgets/player_artwork_image.dart';
 import '../../widgets/playback_status_feedback.dart';
@@ -146,7 +145,13 @@ double _cornerEatenWidth({required double radius, required double height}) {
 final ValueNotifier<bool> miniPlayerSwipeSwitchEnabled =
     ValueNotifier<bool>(true);
 
-/// 底部常驻迷你播放条。
+/// 底部常驻迷你播放条（NetEase 式浮动胶囊）。
+///
+/// 形态：左右各留 [kMorphResidentSideMargin]（8）、距底栏 [kMorphResidentBottomMargin]
+/// （6）的 stadium 圆角卡片（半径 [kMorphResidentBarRadius] = 28 = 半高），底色取
+/// [resolveMiniPlayerBackground]，带上极轻投影；卡内自上而下 = 2dp 进度细线 + 内容
+/// 行（左侧 42dp **正圆自转**封面 → 歌名（超宽缓慢滚动）/ 歌手 → 右侧圆形实心播放键
+/// + 队列入口）。
 ///
 /// 点击调用 [fullPlayerRoute] push 路由，由路由自带 400ms 入场动画。
 ///
@@ -155,6 +160,10 @@ final ValueNotifier<bool> miniPlayerSwipeSwitchEnabled =
 ///
 /// 支持水平滑动切歌：封面+歌曲信息跟随手指实时平移，松手达阈值触发切歌并
 /// AnimatedSwitcher 滑入滑出过渡，未达阈值回弹归位。右侧按钮不参与滑动。
+///
+/// **几何契约**：本条 box 的可见实体 = 胶囊本体，登记进
+/// `BottomBarMorphRegistry.residentRect` 的也是胶囊本体（不含留白带），
+/// 形态交叉过渡浮层的 p=0 端点据此逐像素重合（见 `_scheduleRegisterResidentRect`）。
 class MiniPlayer extends StatefulWidget {
   const MiniPlayer({super.key});
 
@@ -194,6 +203,20 @@ class _MiniPlayerState extends State<MiniPlayer>
   // 横向偏出去的矩形。探针闭包捕获的是**构建当时**的 `currentSong.id`，与本
   // 字段一比即可区分，无需任何「切歌进行中」标志（也就无需动切歌状态机）。
   String? _coverSongId;
+
+  /// 封面自转是否已挂在共享节拍上（[SpectrumDiscSpin]，与播放页圆盘同一份相位）。
+  bool _coverSpinAttached = false;
+
+  /// 最近一帧留白层算出的「胶囊底端距本条 box 底端的留白」
+  /// （= 底部净空 + 悬浮留白 [kMorphResidentBottomMargin]）。
+  ///
+  /// 帧末登记常驻条矩形时要据此把底端收进胶囊本体（见
+  /// [_scheduleRegisterResidentRect]）。留白层的 builder 与本帧帧末回调同属一帧，
+  /// 读到的必是当帧值。
+  double _pillBottomInset = kMorphResidentBottomMargin;
+
+  /// 队列弹层的滚动锚点（`PlayerPlaylistView` 挂载时回填当前曲目位置）。
+  final PlaylistScrollAnchor _queueAnchor = PlaylistScrollAnchor();
 
   // 拖动触发阈值
   static const double _velocityThreshold = 400.0; // px/s
@@ -253,6 +276,11 @@ class _MiniPlayerState extends State<MiniPlayer>
     _snapController.dispose();
     _entranceController.dispose();
     _dragRelease.dispose();
+    if (_coverSpinAttached) {
+      SpectrumDiscSpin.instance.detach(this);
+      _coverSpinAttached = false;
+    }
+    _queueAnchor.dispose();
     super.dispose();
   }
 
@@ -807,18 +835,42 @@ class _MiniPlayerState extends State<MiniPlayer>
                 alone: alone,
                 t: _collapseT(context, collapse),
               );
-              return DecoratedBox(
-                // 底色画在这一层（含底部净空区）：净空带与条体同色，不露白边。
-                // 取值与展开面板的过渡态底色同源（resolveMiniPlayerBackground），
-                // p=0 时面板窗口恰好压在本条上，颜色一致才看不出「起点色差」。
-                decoration: BoxDecoration(color: background),
-                child: Padding(
-                  // 底部净空：自身即屏幕最底部时（二级路由 / 横屏侧栏 /
-                  // 导航栏隐藏），同时防住屏幕圆角裁切与系统手势条；下方还压着
-                  // NavigationBar 时沿用原 SafeArea(bottom: true) 口径
-                  // （Scaffold 已移除 body 的 bottom padding，实测为 0，两者等价）。
-                  padding: EdgeInsets.only(bottom: clearance.bottom),
-                  child: child,
+              final bottomInset =
+                  clearance.bottom + kMorphResidentBottomMargin;
+              _pillBottomInset = bottomInset;
+              return Padding(
+                // 悬浮留白：左右各 8、距底栏 6（NetEase 迷你条的浮动胶囊口径，
+                // 与 `bottom_bar_morph_layout_test.dart` 的端点常量同源）。
+                // 底部净空带（防屏幕圆角 / 手势条）留在胶囊**之外**，由屏幕
+                // 底色 / 壁纸透出 —— 净空带不再是条体的一部分，这正是「浮起」
+                // 与改动前「贴满整宽的通栏」的差别。
+                padding: EdgeInsets.fromLTRB(
+                  kMorphResidentSideMargin,
+                  0,
+                  kMorphResidentSideMargin,
+                  bottomInset,
+                ),
+                child: DecoratedBox(
+                  // 胶囊本体：底色仍取 `resolveMiniPlayerBackground`（与展开
+                  // 面板的过渡态底色同源，p=0 时看不出起点色差），外加
+                  // stadium 圆角（= 半高）+ 极轻投影，读作浮在内容之上的卡片。
+                  decoration: BoxDecoration(
+                    color: background,
+                    borderRadius: BorderRadius.circular(kMorphResidentBarRadius),
+                    boxShadow: [
+                      BoxShadow(
+                        color: colorScheme.shadow.withValues(alpha: 0.10),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    // 内容与顶置进度线都裁在胶囊圆角内：进度直线两端被圆角收
+                    // 掉，读作「胶囊里的一条细线」而不是横贯屏幕的分隔线。
+                    borderRadius: BorderRadius.circular(kMorphResidentBarRadius),
+                    child: child,
+                  ),
                 ),
               );
             },
@@ -864,8 +916,22 @@ class _MiniPlayerState extends State<MiniPlayer>
                     child: IgnorePointer(
                       child: Opacity(
                         opacity: (1.0 - t).clamp(0.0, 1.0),
-                        child: ColoredBox(
-                          color: background,
+                        // 遮罩与胶囊同形（同留白 + 同圆角），否则入场那 300ms
+                        // 会露出一块比胶囊宽一圈的方角色块。
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            kMorphResidentSideMargin,
+                            0,
+                            kMorphResidentSideMargin,
+                            _pillBottomInset,
+                          ),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: background,
+                              borderRadius:
+                                  BorderRadius.circular(kMorphResidentBarRadius),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -899,8 +965,12 @@ class _MiniPlayerState extends State<MiniPlayer>
   /// 持续登记本条矩形（设计像素、锚点空间），供 `BottomBarMorphOverlay` 取形态
   /// 交叉过渡的常驻条端点。
   ///
-  /// 量的是**自身 render box**（与 [_onRawDown] 同一个 box、同一空间），口径 =
-  /// 含底部净空、底端到自身 box 底端。用 post-frame 排到本帧绘制之后，避免在
+  /// 量的是**自身 render box**（与 [_onRawDown] 同一个 box、同一空间），再把留白
+  /// 收掉登记**胶囊本体**：左右各内缩 [kMorphResidentSideMargin]、底端上抬
+  /// [kMorphResidentBottomMargin] + 底部净空（[_pillBottomInset]）。浮层端点 p=0
+  /// 要与浮起的胶囊逐像素重合，登记整条 box 会让起点宽 16 / 高一个净空带
+  /// （见同文件 `_fallbackResidentRect` 的同口径算法）。
+  /// 用 post-frame 排到本帧绘制之后，避免在
   /// build/layout 里写登记簿触发 "setState during build"（同
   /// `player_panel_frame.dart` 在 layout 阶段写 `pageOffset` 的做法）。
   ///
@@ -928,7 +998,16 @@ class _MiniPlayerState extends State<MiniPlayer>
       // 「RenderObject.getTransformTo: attached」断言（2026-10-16 TV 真机刷屏）。
       if (box == null || !box.attached || !box.hasSize) return;
       final origin = box.localToGlobal(Offset.zero, ancestor: _scaleAnchor);
-      BottomBarMorphRegistry.instance.residentRect = origin & box.size;
+      final double pillWidth =
+          (box.size.width - 2 * kMorphResidentSideMargin).clamp(0.0, box.size.width);
+      final double pillHeight =
+          (box.size.height - _pillBottomInset).clamp(0.0, box.size.height);
+      BottomBarMorphRegistry.instance.residentRect = Rect.fromLTWH(
+        origin.dx + kMorphResidentSideMargin,
+        origin.dy,
+        pillWidth,
+        pillHeight,
+      );
     });
   }
 
@@ -953,6 +1032,52 @@ class _MiniPlayerState extends State<MiniPlayer>
     );
   }
 
+  /// 封面的自转收口（NetEase 迷你条口径：封面是一张缓慢自转的唱片）。
+  ///
+  /// 角度取共享相位 [SpectrumDiscSpin]（与播放页圆盘同一份，8s/圈）：只在这里
+  /// 决定「挂不挂共享节拍」，与 `spectrum_artwork.dart` 同一收口 ——
+  /// 必须同时满足**正在播放 + 本条可见（TickerMode 开）+ 未开减弱动态**，
+  /// 否则就是本仓最常见的漏电点「组件不可见仍持续产帧」（AGENTS §10.4.3；
+  /// 共享 `Timer` 不受 `TickerMode` 约束，§10.3）。
+  ///
+  /// 暂停 / 让位 / 后台时只解绑、不复位相位：恢复播放时从当前角度接着转，
+  /// 与播放页圆盘的交棒角度也才对得上。
+  void _syncCoverSpin(bool playing) {
+    final bool shouldRun = playing && _tickerModeEnabled && !_reduceMotion;
+    if (shouldRun == _coverSpinAttached) return;
+    _coverSpinAttached = shouldRun;
+    if (shouldRun) {
+      SpectrumDiscSpin.instance.attach(this);
+    } else {
+      SpectrumDiscSpin.instance.detach(this);
+    }
+  }
+
+  /// 打开「正在播放」队列弹层（迷你条的队列入口）。
+  ///
+  /// 与完整播放页的队列按钮同一套内容（[PlayerPlaylistView] + 滚动锚点：
+  /// 挂载时先滚到当前曲目，交棒上下文一致），只是宿主换成底部弹层。
+  /// 弹层用默认主题底色（不钉死播放页的暗色），迷你条在任何主题 / 车机面板
+  /// 下打开都不突兀。
+  void _showQueue(BuildContext context) {
+    AppHaptics.click(HapticCategory.control);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (_) => SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.62,
+        // 弹层用默认主题底色（浅色），必须用 MD3 莫奈配色；若沿用播放页的
+        // AM 配色（白色文字，为深色背景设计），白字落在浅色弹层上几乎不可见。
+        child: PlayerPlaylistView(
+          scrollAnchor: _queueAnchor,
+          useAmColors: false,
+        ),
+      ),
+    );
+  }
+
   /// 条体内容（不含底色与底部净空 —— 两者在 build 的留白层里逐帧插值）。
   ///
   /// [collapse] / [alone] 供行级左右内边距的逐帧层使用：那一层同样只重建
@@ -968,6 +1093,8 @@ class _MiniPlayerState extends State<MiniPlayer>
     // 记录本次构建的封面归属：封面探针的 paint 回调据此丢弃「正在滑出的旧封面」
     // 上报的矩形。build 阶段写普通字段（非 setState），安全。
     _coverSongId = currentSong.id as String;
+    // 封面自转的挂/解绑（只在条体真的重建时同步一次，不在逐帧层里做）。
+    _syncCoverSpin(playerProvider.isPlaying);
     // 文字样式在此算一次，真实文本与形变槽位共用同一份实例：
     // 两处若各算一次，`TextStyle` 的 `==` 仍成立，但共享实例更省事、也不会漂移。
     final textTheme = Theme.of(context).textTheme;
@@ -1024,12 +1151,16 @@ class _MiniPlayerState extends State<MiniPlayer>
         // 左右内边距在「自身即屏幕最底部」时按圆角反解值加宽（本机 R=58 /
         // 底部 20dp → 15dp），有导航栏时为 4dp。
         //
-        // 垂直 2 恒定、只有左右随收起进度变，故拆成两层：外层静态 Padding 管
-        // vertical，内层 AnimatedBuilder 逐帧只改左右 —— 整行内容（封面 / 文字 /
-        // 三个按钮 / 探针）作为 child 跨帧复用，转场期间一个都不重建。放在**行**
-        // 上而不是整条上，进度条保持满宽（与改动前逐像素一致）。
+        // 垂直 6 恒定（= 胶囊内上下各 6，见 `kMorphResidentRowVerticalInset`：
+        // 进度 2 + 6 + 封面 42 + 6 = 胶囊高 56）、只有左右随收起进度变，故拆成
+        // 两层：外层静态 Padding 管 vertical，内层 AnimatedBuilder 逐帧只改左右
+        // —— 整行内容（封面 / 文字 / 按钮 / 探针）作为 child 跨帧复用，转场期间
+        // 一个都不重建。放在**行**上而不是整条上，进度条保持满宽（与浮层端点
+        // 的 `rowTop = 8` 同源）。
         Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.symmetric(
+            vertical: kMorphResidentRowVerticalInset,
+          ),
           child: AnimatedBuilder(
             animation: collapse,
             child: Row(
@@ -1083,13 +1214,13 @@ class _MiniPlayerState extends State<MiniPlayer>
                           offset: Offset(_dragOffset, 0),
                           child: Row(
                             children: [
-                              // 封面形变的起点探针：把 44×44 封面在屏幕上的
+                              // 封面形变的起点探针：把 42×42 正圆封面在屏幕上的
                               // 矩形上报给 PlayerCoverMorphBus，供形变层从迷你条
                               // 位置起飞。
                               //
                               // 为什么紧贴封面、放在 AnimatedSwitcher **里面**：
                               // 探针量的是自己那个盒子。只有贴住封面才量得到真正的
-                              // 44×44；放到 AnimatedSwitcher 外面（那层 Expanded）
+                              // 42×42；放到 AnimatedSwitcher 外面（那层 Expanded）
                               // 量到的是整条滑动区（宽约 60% 屏宽），起点会持续
                               // 偏到屏幕中央去，是 100% 复现的错。
                               // 里面会有「新旧两份并存」的问题（见下方回调），
@@ -1108,8 +1239,19 @@ class _MiniPlayerState extends State<MiniPlayer>
                                   // 离场的那份，直接丢弃。只认当前封面，形变起点
                                   // 在切歌的 300ms 内也保持准确。
                                   if (currentSong.id != _coverSongId) return;
-                                  PlayerCoverMorphBus.instance
-                                      .publishMini(rect);
+                                  // 上报「正圆 + 当前唱片角」：常驻端封面已是缓慢
+                                  // 自转的圆盘，若仍按方框圆角 + 0 角上报，交棒首帧
+                                  // 会把转着的圆盘硬掰回方形/0 角（见
+                                  // `bottom_bar_morph_overlay.dart` 的
+                                  // `residentCoverRotation`）。
+                                  // 探针刻意包在旋转层**外面**：量到的是稳定外接
+                                  // 方框，不随自转逐帧抖动。
+                                  PlayerCoverMorphBus.instance.publishMini(
+                                    rect,
+                                    cornerRadius: rect.width / 2,
+                                    rotation:
+                                        SpectrumDiscSpin.instance.angle.value,
+                                  );
                                 },
                                 child: ValueListenableBuilder<double>(
                                   // 形变层一接管就**立即**让位，不再做淡出。
@@ -1123,7 +1265,7 @@ class _MiniPlayerState extends State<MiniPlayer>
                                   // 必须自己订阅：外层 _buildContent 只构建一次
                                   // （被 build 里的 ValueListenableBuilder 当
                                   // child 复用），不随 playerExpansion 重建。
-                                  // child 形式保证 ClipRRect 子树只构造一次、
+                                  // child 形式保证旋转子树只构造一次、
                                   // 逐帧只被重新挂载，不重建 SmartArtworkImage。
                                   valueListenable: playerExpansion,
                                   builder: (context, expansion, cover) => Opacity(
@@ -1134,21 +1276,41 @@ class _MiniPlayerState extends State<MiniPlayer>
                                         : 1.0,
                                     child: cover,
                                   ),
-                                  child: ClipRRect(
-                                    borderRadius: AppRadius.coverAll,
+                                  child: ClipOval(
+                                    // 正圆封面（NetEase 迷你条的唱片形态）：
+                                    // 直径 = `miniPlayerCoverSize`（42）。
                                     child: SizedBox(
                                       width: BottomChromeDimens
                                           .miniPlayerCoverSize,
                                       height: BottomChromeDimens
                                           .miniPlayerCoverSize,
-                                      child: SmartArtworkImage(
-                                        artworkUri: currentSong.artworkUri,
-                                        fallbackFilePath:
-                                            currentSong.localPath,
-                                        songId: currentSong.id,
-                                        size: BottomChromeDimens
-                                            .miniPlayerCoverSize,
-                                        borderRadius: AppRadius.cover,
+                                      child: AnimatedBuilder(
+                                        // 自转只重建这一层：角度取共享相位
+                                        // （与播放页圆盘同一份，见
+                                        // `SpectrumDiscSpin`），封面图作为 child
+                                        // 跨帧复用，不重解码。
+                                        animation:
+                                            SpectrumDiscSpin.instance.angle,
+                                        builder: (context, cover) =>
+                                            Transform.rotate(
+                                          angle: SpectrumDiscSpin
+                                              .instance.angle.value,
+                                          child: cover,
+                                        ),
+                                        child: SmartArtworkImage(
+                                          artworkUri: currentSong.artworkUri,
+                                          fallbackFilePath:
+                                              currentSong.localPath,
+                                          songId: currentSong.id,
+                                          size: BottomChromeDimens
+                                              .miniPlayerCoverSize,
+                                          // 图内也按正圆裁：外圈 ClipOval 已
+                                          // 兜底，但内层给了同半径，旋转时任何
+                                          // 角度都不会露出方角。
+                                          borderRadius: BottomChromeDimens
+                                                  .miniPlayerCoverSize /
+                                              2,
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1165,14 +1327,17 @@ class _MiniPlayerState extends State<MiniPlayer>
                                   song: currentSong,
                                   titleStyle: miniTitleStyle,
                                   subtitleStyle: miniSubtitleStyle,
-                                  // 取链较慢时在歌名下方给出获取过程提示，
-                                  // 取到地址后自动恢复显示歌手。
+                                  // NetEase 迷你条口径：歌名单行超宽时缓慢滚动
+                                  // （起停往返 + 两端渐隐），而不是省略号 ——
+                                  // 常驻条是「常驻」信息位，长歌名截断更损可读性。
+                                  // 不溢出时与改动前逐像素一致（见
+                                  // [GentleScrollingText] 的非溢出分支）。
+                                  marqueeTitle: true,
+                                  // 取链过程/取链失败时在歌名下方给出提示，
+                                  // 成功或切歌后自动恢复显示歌手。
                                   // 仅换源模式：酷狗模式的取链窗口保持原样。
                                   subtitleText:
-                                      SourceManager.instance.isScriptMode &&
-                                          playerProvider.isResolvingUrl
-                                      ? '正在获取播放链接…'
-                                      : null,
+                                      playerProvider.playbackSubtitleOverride,
                                 ),
                               ),
                             ],
@@ -1184,13 +1349,19 @@ class _MiniPlayerState extends State<MiniPlayer>
                   ),
                 ),
                 // —— 固定区：右侧按钮不参与滑动 ——
-                // 桌面歌词按钮 + 播放控制：与交叉过渡浮层共用（内容只留一个实现）。
-                // 常驻条侧两者都满显（opacity/widthFactor = 1），逐像素与改动前一致。
-                // tv: 顶栏迷你条只保留播放/暂停——下一首与桌面歌词按钮按需求移除
-                // （完整播放页 / 通知栏 / 遥控媒体键均有等价入口）。
-                if (!kTvBuild)
-                  const PlayerBarLyricButton(opacity: 1.0, widthFactor: 1.0),
-                PlayerBarTransport(player: playerProvider, showNext: !kTvBuild),
+                // 控制簇与交叉过渡浮层共用（内容只留一个实现）：NetEase 迷你条
+                // 口径 = 圆形实心播放键 + 队列（播放列表）入口，总宽 80（2 × 40
+                // 槽位），与浮层端点 `kMorphResidentTrailingWidth` 同宽 —— 交棒
+                // 换装时按钮簇的位置不跳。
+                // 桌面歌词按钮自本条移出（改版口径：迷你条只留播放与队列；歌词
+                // 开关在完整播放页 / 设置页）；TV 顶栏迷你条仍只保留播放/暂停。
+                PlayerBarTransport(
+                  player: playerProvider,
+                  showNext: false,
+                  circularPlayButton: true,
+                  showQueueButton: !kTvBuild,
+                  onQueuePressed: kTvBuild ? null : () => _showQueue(context),
+                ),
               ],
             ),
             builder: (context, child) => Padding(

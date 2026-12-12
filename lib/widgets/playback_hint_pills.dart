@@ -83,7 +83,9 @@ Widget? playerHintPillsFor(PlayerProvider player, {required bool amStyle}) {
   final state = PlaybackHintState.resolve(
     streamBuffering: streamBuffering,
     // 有错误在展示时不报「缓冲中」：上方 PlaybackStatusFeedback 的错误条才是当时的真话。
-    hasError: player.resolveErrorForDisplay != null,
+    // 已判定「起播卡死」时同理收掉「缓冲中」，避免一直挂着误导用户。
+    hasError:
+        player.resolveErrorForDisplay != null || player.isPlaybackStalled,
     crossfading: player.crossfadeActiveNotifier.value,
     accompanying: player.accompanyActiveNotifier.value,
     accompanyLoading: player.accompanyLoadingNotifier.value,

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/services/remote/remote_storage_config.dart';
+import '../../core/source/audio_file_cache_service.dart';
 import '../../core/source/song_identity.dart';
 import '../../core/source/source_manager.dart';
 import '../../core/source/source_mode_provider.dart';
@@ -30,44 +31,53 @@ class SongSourceBadge extends StatelessWidget {
     final modeProvider = context.watch<SourceModeProvider>();
     if (!modeProvider.showSourceBadge) return const SizedBox.shrink();
 
-    final manager = SourceManager.instance;
-    final scriptSong = song.isOnline && manager.isScriptSong(song);
-    final parts = <String>[
-      _platformLabel,
-      if (song.isOnline) scriptSong ? '脚本' : '酷狗官方',
-      if (scriptSong) _strategyLabel(modeProvider.urlCacheStrategy),
-    ];
-    final effectiveColor =
-        color ?? Theme.of(context).colorScheme.onSurfaceVariant;
+    // 缓存索引变化（边播边缓存下满一首）时刷新「已缓存」标识。
+    return ListenableBuilder(
+      listenable: AudioFileCacheService.instance,
+      builder: (context, _) {
+        final manager = SourceManager.instance;
+        final scriptSong = song.isOnline && manager.isScriptSong(song);
+        final cached =
+            song.isOnline && AudioFileCacheService.instance.isCached(song);
+        final parts = <String>[
+          _platformLabel,
+          if (song.isOnline) scriptSong ? '脚本' : '酷狗官方',
+          if (scriptSong) _strategyLabel(modeProvider.urlCacheStrategy),
+          if (cached) '已缓存',
+        ];
+        final effectiveColor =
+            color ?? Theme.of(context).colorScheme.onSurfaceVariant;
 
-    return Align(
-      alignment: align,
-      child: Padding(
-        padding: EdgeInsets.only(top: dense ? 2 : 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              _icon(scriptSong),
-              size: dense ? 11 : 13,
-              color: effectiveColor.withValues(alpha: 0.8),
+        return Align(
+          alignment: align,
+          child: Padding(
+            padding: EdgeInsets.only(top: dense ? 2 : 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _icon(scriptSong),
+                  size: dense ? 11 : 13,
+                  color: effectiveColor.withValues(alpha: 0.8),
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    parts.join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: effectiveColor,
+                          fontSize: dense ? 10 : 11,
+                          letterSpacing: 0.2,
+                        ),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: 4),
-            Flexible(
-              child: Text(
-                parts.join(' · '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: effectiveColor,
-                      fontSize: dense ? 10 : 11,
-                      letterSpacing: 0.2,
-                    ),
-              ),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 

@@ -2948,6 +2948,8 @@ class _MainLayoutState extends State<_MainLayout>
   Widget build(BuildContext context) {
     final tabConfig = context.watch<TabConfigProvider>();
     final visibleTabs = tabConfig.visibleTabs;
+    // 底栏「只显示文字（隐藏图标）」设置（竖屏底栏专用）
+    final navTextOnly = context.watch<ThemeProvider>().navTextOnly;
     // 车机侧边面板横跨全高，主界面若被压到 600dp 以下会从横屏 rail 退化成
     // 带底部导航栏的 compact 布局；页面按整屏高度布局的底部就被底栏槽位遮住。
     // 只在横屏 + 侧边面板（非底部布局）时让形态判定回到整屏宽度。
@@ -3073,6 +3075,7 @@ class _MainLayoutState extends State<_MainLayout>
                   railDestinations: railDestinations,
                   drawerDestinations: drawerDestinations,
                   selectedIndex: _selectedIndex,
+                  navTextOnly: navTextOnly,
                   onDestinationSelected: (index) {
                     // 守卫：FullPlayer 在栈顶时（展开进度 > 0.5），忽略 tab 切换，
                     // 避免与 FullPlayer 动画叠加导致状态混乱。

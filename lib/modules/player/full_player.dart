@@ -64,6 +64,9 @@ import 'sleep_timer_sheet.dart';
 import 'speed_picker_sheet.dart';
 import 'song_info_page.dart';
 import '../../providers/favorites_provider.dart';
+import '../../core/source/song_identity.dart';
+import '../../services/netease/netease_account_service.dart';
+import '../user/netease_login_sheet.dart';
 import '../../data/repositories/song_match_repository.dart';
 import '../../providers/song_match_provider.dart';
 import '../../providers/kugou_provider.dart';
@@ -4488,6 +4491,24 @@ class _FullPlayerState extends State<FullPlayer>
   /// （不循环 → 列表循环 → 单曲循环 → 随机），传输行因此从 5 个目标回到 3 个，
   /// 播放键得以放大；模式与收藏落在居中留下的左右空白里，不额外占纵向高度。
   /// 倍速在右上角的更多菜单里；投屏与音质在「播放与输出」面板里。
+  /// 收藏当前播放歌曲。
+  ///
+  /// 网易云平台歌曲的红心落进网易云账号的「我喜欢的音乐」，需先登录网易云；
+  /// 未登录时先弹登录入口，登录成功后再写入。其余歌曲走各自的收藏 Provider。
+  Future<void> _toggleFavorite(Song song) async {
+    if (!song.isOnline) {
+      context.read<LocalFavoritesProvider>().toggleFavorite(song.id);
+      return;
+    }
+    if (song.effectivePlatform == 'netease' &&
+        !NeteaseAccountService.instance.isLoggedIn) {
+      final ok = await showNeteaseLoginSheet(context);
+      if (!ok || !mounted) return;
+    }
+    if (!mounted) return;
+    await context.read<FavoritesProvider>().toggleFavorite(song);
+  }
+
   Widget _buildMainControls(
     PlayerProvider playerProvider,
     ColorScheme colorScheme, {
@@ -4571,13 +4592,7 @@ class _FullPlayerState extends State<FullPlayer>
                       } else {
                         AppHaptics.heavy(HapticCategory.transport);
                       }
-                      if (isOnline) {
-                        context.read<FavoritesProvider>().toggleFavorite(song);
-                      } else {
-                        context.read<LocalFavoritesProvider>().toggleFavorite(
-                          song.id,
-                        );
-                      }
+                      _toggleFavorite(song);
                     },
               // 长按：在线歌曲弹出 AI 推荐歌曲面板
               onLongPress: song != null && isOnline

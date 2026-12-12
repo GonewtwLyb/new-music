@@ -1154,6 +1154,18 @@ class KugouCommentList {
       childrenId: _str(data['childrenid'] ?? ''),
     );
   }
+
+  /// 与 [KugouCommentList.fromJson] 对应的序列化（评论快照缓存用）。
+  ///
+  /// 字段名刻意沿用 `fromJson` 认的别名（`comments` / `count` / `childrenid`），
+  /// 回读时能原路解析；`hotComments` 写成 `hot_list`，其中每条的
+  /// `is_hot`/`is_star` 由 [KugouComment.toJson] 显式带出，合并时不会丢标记。
+  Map<String, dynamic> toJson() => {
+        'comments': comments.map((e) => e.toJson()).toList(),
+        'hot_list': hotComments.map((e) => e.toJson()).toList(),
+        'count': total,
+        'childrenid': childrenId,
+      };
 }
 
 /// 评论附带图片（上游评论项的 `images` 数组元素）。
@@ -1172,6 +1184,13 @@ class CommentImage {
   /// 宽高比；尺寸缺失或非法时回退 1.0，避免除零与布局塌陷。
   double get aspectRatio =>
       (width > 0 && height > 0) ? width / height : 1.0;
+
+  /// 与 [listFromJson] 对应的序列化（评论快照缓存用）。
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        'width': width,
+        'height': height,
+      };
 
   /// 解析上游 images 数组，跳过无效项（无 url / 非 Map）。
   static List<CommentImage> listFromJson(dynamic raw) {
@@ -1332,6 +1351,33 @@ class KugouComment {
       ),
     );
   }
+
+  /// 与 [KugouComment.fromJson] 严格对应的序列化（评论快照缓存用）。
+  ///
+  /// 两个注意点：
+  /// - `isHot`/`isStar` 在 [KugouComment.fromJson] 里是**构造参数**而非固定
+  ///   JSON 字段，但它会优先读 `is_hot`/`is_star`；这里必须显式写出来，
+  ///   否则快照回读后「歌手评论/精彩评论」会全部退化成普通评论。
+  /// - 其余 key 都取自 `fromJson` 的首选字段名，保证回读时不会再走默认值
+  ///   （例如 `user_name` 缺失会被写成「匿名用户」、`createtime` 缺失会变 0）。
+  Map<String, dynamic> toJson() => {
+        'commentid': id,
+        'user_name': username,
+        'user_pic': avatar,
+        'content': content,
+        'createtime': time,
+        'like_count': likes,
+        'reply_num': replyCount,
+        'is_hot': isHot,
+        'is_star': isStar,
+        'pid': parentId,
+        'special_child_id': specialId,
+        'tid': tid,
+        'code': code,
+        'user_id': userId,
+        'images': images.map((e) => e.toJson()).toList(),
+        'mixsongid': mixSongId,
+      };
 }
 
 class KugouLyric {

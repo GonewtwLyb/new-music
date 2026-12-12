@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -32,12 +32,14 @@ import 'core/services/music_haptics_service.dart';
 import 'core/services/play_history_sync_service.dart';
 import 'core/services/usb_audio_service.dart';
 import 'core/services/wakelock_service.dart';
+import 'core/source/audio_file_cache_service.dart';
 import 'data/repositories/settings_repository.dart';
 import 'providers/theme_provider.dart';
 import 'modules/update/update_check_service.dart';
 import 'modules/onboarding/onboarding_content.dart' show kOnboardingCompletedKey;
 import 'modules/onboarding/user_agreement_page.dart';
 import 'services/kugou_server.dart';
+import 'services/netease/netease_account_service.dart';
 import 'utils/landscape_immersive.dart';
 import 'widgets/apple_lyrics/layout/lyric_preferences.dart';
 import 'widgets/md3_lyric_preferences.dart';
@@ -70,7 +72,27 @@ bool _windowsExitInProgress = false;
 Future<void> finishWindowsAppExit() =>
     windows_lifecycle.finishWindowsAppExit();
 
+/// 网易云图片 CDN（p1/p2.music.126.net 等）会拦截 Dart 默认 UA
+/// （`Dart/3.x (dart:io)`）并返回 HTTP 403，导致头像、歌曲封面、歌单封面
+/// 全部空白。这里统一给所有 HttpClient 设置浏览器 UA，一次性修复
+/// `Image.network` 与 `CachedNetworkImage`（flutter_cache_manager）的图片请求。
+const String _kImageUserAgent =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+class _BrowserUaHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.userAgent = _kImageUserAgent;
+    return client;
+  }
+}
+
 Future<void> main() async {
+  // 在创建任何 HttpClient 之前装好全局 UA 覆盖（必须在 runApp / 首张图片
+  // 请求之前，且不依赖 Zone，保证图片缓存库同样生效）。
+  HttpOverrides.global = _BrowserUaHttpOverrides();
   // Zone 级兜底：任何未被 try/catch 与错误钩子接住的异步错误都记入诊断日志
   runZonedGuarded(_main, (error, stack) {
     DiagnosticLogger.instance.e('Zone 未捕获错误: $error\n$stack');
@@ -200,8 +222,15 @@ Future<(bool, bool, bool, ThemeMode?)> runBootstrap() async {
     // 回填歌曲弹幕四镜像（开关/速度/颜色/只看）：宿主直读镜像，
     // 不回填则重启后设置静默回退默认值。
     _restoreSongDanmakuPref(),
+    // 恢复网易云 Cookie 登录态：让换源模式的歌单/播放携带账号态，
+    // 不必先打开「我的」页。失败静默，不影响启动。
+    NeteaseAccountService.instance.init().catchError((_) {}),
   ]);
   markStartup('local_preferences_ready');
+
+  // 后台预热「音频字节缓存」索引：让列表 / 播放页的「已缓存」标识冷启动即可用
+  // （不阻塞首帧；失败静默，不影响启动）。
+  unawaited(AudioFileCacheService.instance.ensureInit().catchError((_) {}));
 
   // 注册通知栏/悬浮窗回调（悬浮窗内按钮 → DesktopLyricService；通知栏桌面歌词按钮 → toggle）
   MediaNotificationService.initCallbacks();
