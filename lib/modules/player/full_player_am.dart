@@ -61,6 +61,7 @@ import '../settings/equalizer_settings_page.dart';
 import '../sheet/song_sheet_sheet.dart';
 import '../sound/sounds_page.dart';
 import 'mv_player_page.dart';
+import 'song_source_badge.dart';
 import 'accompany_toggle.dart';
 import 'widgets/low_res_blur.dart';
 import 'audio_quality_dialog.dart';
@@ -4611,6 +4612,12 @@ class _AmStyleFullPlayerState extends State<AmStyleFullPlayer>
             style: spec.subtitleStyle,
           ),
         ),
+        if (currentSong is Song)
+          SongSourceBadge(
+            song: currentSong,
+            align: spec.align,
+            color: Colors.white70,
+          ),
       ],
     );
   }

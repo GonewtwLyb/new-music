@@ -78,6 +78,7 @@ import 'comment_compose_sheet.dart';
 import 'comments_view.dart';
 import 'lyrics_view.dart';
 import 'player_tab_layout.dart';
+import 'song_source_badge.dart';
 import 'player_tab_pager.dart';
 import 'player_volume_state.dart';
 import 'player_wide_pane.dart';
@@ -4151,6 +4152,13 @@ class _FullPlayerState extends State<FullPlayer>
               textAlign: textAlign,
             ),
           ),
+          if (currentSong is Song)
+            SongSourceBadge(
+              song: currentSong,
+              align: spec.align,
+              color: spec.subtitleStyle?.color,
+              dense: dense,
+            ),
         ],
       ),
     );

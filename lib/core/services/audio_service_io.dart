@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'music_haptics_service.dart';
 import 'dart:math' as math;
 
@@ -1383,6 +1384,8 @@ class AudioService {
     double? loudnessPeakDb,
     Duration? initialPosition,
     dynamic tag,
+    Object? cacheFile,
+    Map<String, String>? headers,
   }) async {
     abortCrossfade();
     // 音量均衡响度：歌曲未带响度时，回退查「url → 响度」缓存（KugouPlayUrl 解析时记录）
@@ -1393,12 +1396,31 @@ class AudioService {
     }
     _vnLufs = loudnessLufs;
     _vnPeakDb = loudnessPeakDb;
-    await _activePlayer.setUrl(
-      url,
-      headers: const {},
-      initialPosition: initialPosition ?? Duration.zero,
-      tag: tag,
-    );
+    final uri = Uri.parse(url);
+    if (cacheFile is File &&
+        (uri.isScheme('http') || uri.isScheme('https'))) {
+      // 边播边缓存：整曲音频字节落盘到持久 cacheFile（仅网络直链）。
+      // LockCachingAudioSource 仅在整曲下载完成后才把 .part rename 为正式文件，
+      // 故正式文件存在＝完整缓存，下次即可本地优先秒开、离线可听。
+      // ignore: experimental_member_use
+      final source = LockCachingAudioSource(
+        uri,
+        headers: headers,
+        cacheFile: cacheFile,
+        tag: tag,
+      );
+      await _activePlayer.setAudioSource(
+        source,
+        initialPosition: initialPosition ?? Duration.zero,
+      );
+    } else {
+      await _activePlayer.setUrl(
+        url,
+        headers: headers ?? const {},
+        initialPosition: initialPosition ?? Duration.zero,
+        tag: tag,
+      );
+    }
     await _applyNormalizationGainActive();
   }
 
@@ -1429,7 +1451,7 @@ class AudioService {
   /// `seek()` 的 switch），因此依赖「等 ready 再 seek」的写法仍会偶发失效
   /// （Media3 在未播放时不保证自行进入 ready）。见铁律 18。
   Future<void> setPlaylist(
-    List<UriAudioSource> sources, {
+    List<AudioSource> sources, {
     int startIndex = 0,
     Duration? initialPosition,
   }) async {
@@ -1448,17 +1470,17 @@ class AudioService {
     );
   }
 
-  Future<void> addAudioSource(UriAudioSource source) async {
+  Future<void> addAudioSource(AudioSource source) async {
     await _activeSource?.add(source);
   }
 
-  Future<void> addAllAudioSources(List<UriAudioSource> sources) async {
+  Future<void> addAllAudioSources(List<AudioSource> sources) async {
     await _activeSource?.addAll(sources);
   }
 
   /// 在指定位置插入音频源，不打断当前播放。
   /// 用于"下一首播放"等需要在队列中间插入的场景。
-  Future<void> insertAudioSourceAt(int index, UriAudioSource source) async {
+  Future<void> insertAudioSourceAt(int index, AudioSource source) async {
     await _activeSource?.insert(index, source);
   }
 
@@ -1981,7 +2003,7 @@ class AudioService {
   }
 }
 
-UriAudioSource createAudioSource({
+AudioSource createAudioSource({
   required String id,
   required String url,
   required String title,
@@ -1989,17 +2011,32 @@ UriAudioSource createAudioSource({
   String? album,
   Uri? artUri,
   Map<String, String>? headers,
+  File? cacheFile,
 }) {
+  final uri = Uri.parse(url);
+  final tag = <String, dynamic>{
+    'id': id,
+    'title': title,
+    'artist': artist,
+    'album': album,
+    'artUri': artUri?.toString(),
+  };
+  // 边播边缓存：换源脚本源整曲字节落盘到持久 cacheFile。仅对网络直链生效
+  // （file:// 已是本地缓存，无需再包一层）。LockCachingAudioSource 仅在整曲
+  // 下载完成后才把 .part rename 为 cacheFile，故 cacheFile 存在＝完整缓存。
+  if (cacheFile != null && (uri.isScheme('http') || uri.isScheme('https'))) {
+    // ignore: experimental_member_use
+    return LockCachingAudioSource(
+      uri,
+      headers: headers,
+      cacheFile: cacheFile,
+      tag: tag,
+    );
+  }
   return AudioSource.uri(
-    Uri.parse(url),
+    uri,
     // 远程歌曲（WebDAV）的鉴权头，经 just_audio 本地代理附加到播放请求
     headers: headers,
-    tag: {
-      'id': id,
-      'title': title,
-      'artist': artist,
-      'album': album,
-      'artUri': artUri?.toString(),
-    },
+    tag: tag,
   );
 }

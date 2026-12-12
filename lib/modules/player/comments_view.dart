@@ -7,6 +7,7 @@ import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/build_flags.dart';
+import '../../core/source/song_identity.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_toast.dart';
 import '../../data/models/song.dart';
@@ -83,6 +84,7 @@ void showSongCommentsSheet(BuildContext context, Song song) {
               songHash: song.id,
               albumAudioId: song.albumAudioId,
               artworkUri: song.artworkUri,
+              song: song,
               // 绑定 DraggableScrollableSheet 的滚动控制器：
               // 列表滚到顶部后继续上/下拖即可缩放面板高度（0.4~1.0）
               scrollController: scrollController,
@@ -289,6 +291,98 @@ class _CommentsViewState extends State<CommentsView> {
           (widget.song?.isCloud ?? false)) &&
       _resolvedHash == null;
 
+  /// 非酷狗平台的换源歌曲在酷狗曲库里找不到同名歌曲时为 true，
+  /// 界面提示「该平台暂不提供评论」。
+  bool _isForeignUnavailable = false;
+
+  /// 换源歌曲的评论是否通过「搜索酷狗同名歌曲」定位（顶部展示来源提示）。
+  bool _isForeignMatchedBySearch = false;
+
+  /// LX 酷狗平台（`kg`）：sourceId 即官方曲库 hash，可直接查评论。
+  bool get _isLxKugouSong {
+    final song = widget.song;
+    return song != null &&
+        song.isOnline &&
+        !song.isCloud &&
+        song.effectivePlatform.toLowerCase() == 'kg';
+  }
+
+  /// 非酷狗平台的在线换源歌曲（网易云/QQ/酷我/咪咕等）。
+  bool get _isForeignPlatformSong {
+    final song = widget.song;
+    if (song == null || !song.isOnline || song.isCloud) return false;
+    final platform = song.effectivePlatform.toLowerCase();
+    return platform != 'kugou' && platform != 'kg';
+  }
+
+  /// 换源歌曲评论定位：
+  /// - `kg`（LX 酷狗）：sourceId 即官方 hash，直接用；
+  /// - 其他平台：先查匹配记忆，再按歌名 + 歌手搜索酷狗同名歌曲。
+  /// 都失败时标记 [_isForeignUnavailable]。
+  Future<void> _resolveForeignPlatform() async {
+    _isForeignUnavailable = false;
+    _isForeignMatchedBySearch = false;
+    final song = widget.song;
+    if (song == null) return;
+    if (_isLxKugouSong) {
+      _resolvedHash = song.rawSourceId;
+      _resolvedAlbumAudioId = null;
+      return;
+    }
+    if (!_isForeignPlatformSong) return;
+    final matchProvider = context.read<SongMatchProvider?>();
+    if (matchProvider == null) return;
+    // 1) 复用已有匹配记忆（用户手动匹配过）
+    final info = matchProvider.matchedInfo(song.id);
+    if (info != null && info.hash.isNotEmpty) {
+      _resolvedHash = info.hash;
+      _resolvedAlbumAudioId = info.albumAudioId;
+      return;
+    }
+    // 2) 按歌名 + 歌手搜索酷狗同名歌曲
+    final candidates = await matchProvider.searchCandidates(
+      '${song.title} ${song.artist}',
+    );
+    if (!mounted) return;
+    final best = _pickBestCandidate(candidates, song);
+    setState(() {
+      if (best != null) {
+        _resolvedHash = best.hash;
+        _resolvedAlbumAudioId = best.albumAudioId;
+        _isForeignMatchedBySearch = true;
+      } else {
+        _isForeignUnavailable = true;
+      }
+    });
+  }
+
+  /// 从搜索结果中挑选标题一致、歌手最贴近的候选；无标题一致项时返回 null。
+  KugouSongDetail? _pickBestCandidate(
+    List<KugouSongDetail> candidates,
+    Song song,
+  ) {
+    final title = _normalizeName(song.title);
+    if (title.isEmpty) return null;
+    final artist = _normalizeName(song.artist);
+    KugouSongDetail? fuzzy;
+    for (final candidate in candidates) {
+      if (_normalizeName(candidate.songName) != title) continue;
+      final candidateArtist = _normalizeName(candidate.artistName ?? '');
+      if (artist.isEmpty ||
+          candidateArtist.contains(artist) ||
+          artist.contains(candidateArtist)) {
+        return candidate;
+      }
+      fuzzy ??= candidate;
+    }
+    return fuzzy;
+  }
+
+  static String _normalizeName(String input) => input
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll(RegExp(r'[（）()\[\]【】]'), '');
+
   /// 在 initState / songHash 变化时解析：本地/云盘歌曲查匹配记忆，改写生效身份。
   void _resolveLocalMatch() {
     _resolvedHash = null;
@@ -317,7 +411,9 @@ class _CommentsViewState extends State<CommentsView> {
     _scrollController = widget.scrollController ?? ScrollController();
     _scrollController.addListener(_onScroll);
     _resolveLocalMatch();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _resolveForeignPlatform();
+      if (!mounted) return;
       _fetchComments();
     });
   }
@@ -362,6 +458,8 @@ class _CommentsViewState extends State<CommentsView> {
 
   Future<void> _fetchComments({bool silent = false}) async {
     if (_effectiveHash.isEmpty) return;
+    // 非酷狗平台且未找到酷狗同名歌曲：没有可拉取的评论线程。
+    if (_isForeignUnavailable) return;
 
     if (!silent) {
       setState(() {
@@ -847,6 +945,20 @@ class _CommentsViewState extends State<CommentsView> {
     // 但入口控件不能跟着消失。
     return Column(
       children: [
+        if (_isForeignMatchedBySearch)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Text(
+              '评论来自酷狗同名歌曲',
+              style: TextStyle(
+                fontSize: 12,
+                color: widget.isAmStyle
+                    ? const Color(0xB3FFFFFF)
+                    : Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         CommentSortFilterBar(
           sortMode: _sortMode,
           onSortModeChanged: _onSortModeChanged,
@@ -929,13 +1041,24 @@ class _CommentsViewState extends State<CommentsView> {
             Icon(Icons.comment_outlined, size: 48, color: secondaryTextColor),
             const SizedBox(height: 12),
             Text(
-              // 本地歌曲未匹配在线歌曲时，评论无法定位到在线歌曲线程
-              _isUnmatchedLocal ? '未匹配在线歌曲' : '暂无评论',
+              // 本地歌曲未匹配 / 非酷狗平台无同名歌曲时，评论无法定位线程
+              _isForeignUnavailable
+                  ? '该平台暂不提供评论'
+                  : (_isUnmatchedLocal ? '未匹配在线歌曲' : '暂无评论'),
               style: Theme.of(
                 context,
               ).textTheme.titleMedium?.copyWith(color: secondaryTextColor),
             ),
-            if (_isUnmatchedLocal) ...[
+            if (_isForeignUnavailable) ...[
+              const SizedBox(height: 4),
+              Text(
+                '酷狗曲库中未找到同名歌曲；换源模式下仅酷狗平台支持查看评论',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: secondaryTextColor,
+                    ),
+              ),
+            ] else if (_isUnmatchedLocal) ...[
               const SizedBox(height: 4),
               Text(
                 '在歌曲菜单「匹配在线信息」后可查看评论',

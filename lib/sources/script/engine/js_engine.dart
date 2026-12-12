@@ -19,7 +19,9 @@ import 'user_api.dart';
 class JsEngine {
   JsEngine({required this.bridge});
 
-  static const Duration _invokeTimeout = Duration(seconds: 30);
+  // 单次脚本调用超时。设得比上层 resolve 总预算更短，保证一次卡死的调用
+  // 不会吃满整条降档链的时间，让上层仍能继续尝试下一档或回落。
+  static const Duration _invokeTimeout = Duration(seconds: 12);
   static const Duration _pumpInterval = Duration(milliseconds: 8);
 
   final UserApiBridge bridge;
@@ -28,6 +30,11 @@ class JsEngine {
   bool _disposed = false;
   int _seq = 0;
   final Map<int, Completer<dynamic>> _pending = {};
+
+  /// 正在处理的 bridge 请求数（HTTP/解密等），>0 时必须持续泵事件循环。
+  int _dispatching = 0;
+  /// 空闲计数：连续若干 tick 无待办才停泵，避免刚 resolve 后过早停。
+  int _idleTicks = 0;
 
   Future<void> start() async {
     if (_disposed) throw const SourceException('JS 引擎已释放');
@@ -38,18 +45,43 @@ class JsEngine {
     runtime.onMessage('md3', _onMessage);
     _installSyncChannel(runtime);
     _runtime = runtime;
-    _pump = Timer.periodic(_pumpInterval, (_) => _tick());
     await eval(kUserApiPreloadScript, name: 'md3-user-api.js');
+    // 预加载脚本本身可能产生微任务（Promise 初始化），先短促泵一下。
+    _ensurePumping();
   }
+
+  /// 按需启动事件循环泵：仅在有调用/bridge 待办时高频泵，空闲自动停，降低常驻耗电。
+  void _ensurePumping() {
+    if (_disposed) return;
+    _idleTicks = 0;
+    if (_pump != null) return;
+    _pump = Timer.periodic(_pumpInterval, (_) => _tick());
+  }
+
+  void _stopPump() {
+    _pump?.cancel();
+    _pump = null;
+  }
+
+  bool get _hasWork => _pending.isNotEmpty || _dispatching > 0;
 
   void _tick() {
     final runtime = _runtime;
-    if (runtime == null || _disposed) return;
+    if (runtime == null || _disposed) {
+      _stopPump();
+      return;
+    }
     try {
       runtime.executePendingJob();
     } catch (e) {
       debugPrint('[JsEngine] 推进微任务失败: $e');
     }
+    if (_hasWork) {
+      _idleTicks = 0;
+      return;
+    }
+    // 无待办后再多泵两拍让尾随微任务跑完，然后停表省电。
+    if (++_idleTicks >= 2) _stopPump();
   }
 
   /// 同步桥，仅给 `lx.utils.zlib` 用。
@@ -129,12 +161,14 @@ class JsEngine {
     final id = ++_seq;
     final completer = Completer<dynamic>();
     _pending[id] = completer;
+    _ensurePumping();
 
     final code =
         '__md3StartInvoke($id, ${jsonEncode(kind)}, ${jsonEncode(payload)})';
     final result = runtime.evaluate(code);
     if (result.isError) {
       _pending.remove(id);
+      if (!_hasWork) _stopPump();
       throw SourceException(result.stringResult);
     }
 
@@ -200,6 +234,8 @@ class JsEngine {
     String type,
     Map<String, dynamic> payload,
   ) async {
+    _dispatching++;
+    _ensurePumping();
     try {
       final result = await bridge.handle(type, payload);
       _resolve(id, true, result);
@@ -210,13 +246,19 @@ class JsEngine {
   }
 
   void _resolve(int id, bool ok, Object? payload) {
-    if (_disposed) return;
+    if (_disposed) {
+      _dispatching = _dispatching > 0 ? _dispatching - 1 : 0;
+      return;
+    }
     final encoded = jsonEncode(payload ?? <String, dynamic>{});
     // sendMessage 是同步回调，直接在当前调用栈里再 evaluate 会重入 JS，
     // 因此推迟到微任务，等本次 JS 执行栈退出后再回填结果。
     scheduleMicrotask(() {
       final runtime = _runtime;
-      if (runtime == null || _disposed) return;
+      if (runtime == null || _disposed) {
+        _dispatching = _dispatching > 0 ? _dispatching - 1 : 0;
+        return;
+      }
       try {
         final result = runtime.evaluate(
           '__md3BridgeResolve($id, ${ok ? 'true' : 'false'}, $encoded)',
@@ -226,6 +268,10 @@ class JsEngine {
         }
       } catch (e) {
         debugPrint('[JsEngine] 回填结果异常: $e');
+      } finally {
+        _dispatching = _dispatching > 0 ? _dispatching - 1 : 0;
+        _idleTicks = 0;
+        _ensurePumping();
       }
     });
   }

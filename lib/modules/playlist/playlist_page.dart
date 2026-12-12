@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/build_flags.dart';
 import '../../core/layout/adaptive_navigator.dart';
 import '../../core/layout/responsive_layout.dart';
+import '../../core/services/song_download_service.dart';
+import '../../core/source/song_identity.dart';
 import '../../core/theme/app_dimens.dart';
 import '../../core/utils/app_toast.dart';
 import '../../core/utils/entry_transition_gate.dart';
@@ -97,6 +99,12 @@ class _PlaylistPageState extends State<PlaylistPage> {
   // 普通歌单（发现/热门/排行榜）的红心收藏状态
   bool _isCollected = false;
   String? _collectedListId;
+
+  /// 当前歌单是否来自换源脚本平台（非酷狗）。
+  ///
+  /// 脚本平台的推荐歌单没有酷狗侧的歌单 ID：评论入口不展示，
+  /// 相似歌单则按歌单名到酷狗搜索后再取相似（「相似歌单用酷狗」口径）。
+  bool get _isForeignPlaylist => _songs.isNotEmpty && _songs.first.isScriptSong;
 
   // 排序
   PlaylistSongSort _sortBy = PlaylistSongSort.time;
@@ -593,6 +601,47 @@ class _PlaylistPageState extends State<PlaylistPage> {
     );
   }
 
+  /// 批量下载选中歌曲：顺序下载并显示进度，完成后提示成功/失败数。
+  Future<void> _downloadSelectedSongs() async {
+    if (_selectedSongIds.isEmpty) return;
+    final songs = _songs.where((s) => _selectedSongIds.contains(s.id)).toList();
+    if (songs.isEmpty) return;
+    final result = await showDialog<BatchDownloadResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BatchDownloadDialog(songs: songs),
+    );
+    if (!mounted) return;
+    setState(() {
+      _isMultiSelectMode = false;
+      _selectedSongIds.clear();
+    });
+    if (result == null) return;
+    final failed = result.failed;
+    showToast(
+      failed == 0
+          ? '下载完成：成功 ${result.succeeded} 首'
+          : '下载完成：成功 ${result.succeeded} 首，失败 $failed 首',
+    );
+  }
+
+  /// 下载当前歌单全部歌曲：弹出进度对话框，完成后提示成功/失败数。
+  Future<void> _downloadAllSongs() async {
+    if (_songs.isEmpty) return;
+    final result = await showDialog<BatchDownloadResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BatchDownloadDialog(songs: List<Song>.of(_songs)),
+    );
+    if (!mounted || result == null) return;
+    final failed = result.failed;
+    showToast(
+      failed == 0
+          ? '下载完成：成功 ${result.succeeded} 首'
+          : '下载完成：成功 ${result.succeeded} 首，失败 $failed 首',
+    );
+  }
+
   /// 批量删除选中歌曲（M3E 撤销条「延迟提交」模式）。
   ///
   /// 流程：确认对话框 → 本地列表乐观移除 + 弹出撤销条 →
@@ -917,8 +966,11 @@ class _PlaylistPageState extends State<PlaylistPage> {
   /// 「相似歌单」底部弹窗：调 /playlist/similar 获取相似歌单并展示。
   /// 使用 original 歌单的 global_collection_id（listCreateGid 兜底 id）。
   void _showSimilarPlaylists(BuildContext context) {
-    final gid = widget.playlist.listCreateGid ?? widget.playlist.id;
-    if (gid.isEmpty) return;
+    // 脚本平台歌单没有酷狗 gid：按歌单名去酷狗搜索后取同名词条的相似歌单。
+    final gid = _isForeignPlaylist
+        ? null
+        : (widget.playlist.listCreateGid ?? widget.playlist.id);
+    if (!_isForeignPlaylist && (gid == null || gid.isEmpty)) return;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -939,6 +991,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
             ),
             child: _SimilarPlaylistsView(
               gid: gid,
+              searchName: _isForeignPlaylist ? widget.playlist.name : null,
               scrollController: scrollController,
               colorScheme: colorScheme,
             ),
@@ -1749,11 +1802,22 @@ class _PlaylistPageState extends State<PlaylistPage> {
             icon: Icon(_isSearching ? Icons.close : Icons.search),
             onPressed: _toggleSearch,
           ),
-        if (_songs.isNotEmpty && _trackOrder == null)
+        // 未登录酷狗时不展示歌单评论入口（评论依赖酷狗账号）；
+        // 换源脚本平台的推荐歌单没有酷狗歌单 ID，同样不展示评论。
+        if (_songs.isNotEmpty &&
+            !_isForeignPlaylist &&
+            _trackOrder == null &&
+            KugouApiClient().isLoggedIn)
           IconButton(
             icon: const Icon(Icons.comment_outlined),
             onPressed: () => _showCommentsSheet(context),
             tooltip: '评论',
+          ),
+        if (_songs.isNotEmpty && _trackOrder == null)
+          IconButton(
+            icon: const Icon(Icons.download_outlined),
+            onPressed: _isLoading ? null : _downloadAllSongs,
+            tooltip: '下载全部',
           ),
         if (_songs.isNotEmpty && _trackOrder == null)
           IconButton(
@@ -2210,6 +2274,11 @@ class _PlaylistPageState extends State<PlaylistPage> {
                 selectedCount,
                 _songs.where((s) => _selectedSongIds.contains(s.id)).toList(),
               ),
+              IconButton(
+                icon: const Icon(Icons.download_outlined),
+                onPressed: selectedCount > 0 ? _downloadSelectedSongs : null,
+                tooltip: '下载所选',
+              ),
               if (widget.isUserCreated)
                 IconButton(
                   icon: Icon(
@@ -2227,14 +2296,75 @@ class _PlaylistPageState extends State<PlaylistPage> {
   }
 }
 
+/// 批量下载进度对话框：自身负责执行下载，完成后以结果关闭。
+class _BatchDownloadDialog extends StatefulWidget {
+  const _BatchDownloadDialog({required this.songs});
+
+  final List<Song> songs;
+
+  @override
+  State<_BatchDownloadDialog> createState() => _BatchDownloadDialogState();
+}
+
+class _BatchDownloadDialogState extends State<_BatchDownloadDialog> {
+  int _done = 0;
+  bool _cancelled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  Future<void> _run() async {
+    final result = await SongDownloadService.downloadMany(
+      widget.songs,
+      onProgress: (done, total, song, ok) {
+        if (mounted) setState(() => _done = done);
+      },
+      isCancelled: () => _cancelled,
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop(result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = widget.songs.length;
+    return AlertDialog(
+      title: const Text('批量下载'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LinearProgressIndicator(value: total == 0 ? null : _done / total),
+          const SizedBox(height: 12),
+          Text('正在下载 $_done/$total'),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => setState(() => _cancelled = true),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
 /// 「相似歌单」底部弹窗内容：拉取 /playlist/similar 并展示相似歌单列表。
 class _SimilarPlaylistsView extends StatefulWidget {
-  final String gid;
+  /// 酷狗歌单 gid（脚本平台歌单为 null）。
+  final String? gid;
+
+  /// 非空时表示脚本平台歌单：按该名称到酷狗搜索同名词条后再取相似歌单。
+  final String? searchName;
   final ScrollController scrollController;
   final ColorScheme colorScheme;
 
   const _SimilarPlaylistsView({
     required this.gid,
+    this.searchName,
     required this.scrollController,
     required this.colorScheme,
   });
@@ -2260,8 +2390,17 @@ class _SimilarPlaylistsViewState extends State<_SimilarPlaylistsView> {
       _error = null;
     });
     try {
-      final result = await KugouApiClient().getPlaylistSimilar(widget.gid);
-      debugPrint('[SimilarPL] gid=${widget.gid} rawResult=${result}');
+      final resolvedGid = await _resolveGid();
+      if (resolvedGid == null || resolvedGid.isEmpty) {
+        if (!mounted) return;
+        setState(() {
+          _playlists = const [];
+          _loading = false;
+        });
+        return;
+      }
+      final result = await KugouApiClient().getPlaylistSimilar(resolvedGid);
+      debugPrint('[SimilarPL] gid=$resolvedGid rawResult=$result');
       final parsed = _parseSimilarList(result);
       debugPrint('[SimilarPL] parsed=${parsed.length}');
       if (parsed.isNotEmpty) {
@@ -2282,6 +2421,31 @@ class _SimilarPlaylistsViewState extends State<_SimilarPlaylistsView> {
         _error = '加载失败，请稍后重试';
       });
     }
+  }
+
+  /// 解析要用的相似歌单查询 gid：有 gid 直用；否则按歌单名到酷狗搜索，
+  /// 取最佳匹配词条的 global_collection_id。
+  Future<String?> _resolveGid() async {
+    final direct = widget.gid;
+    if (direct != null && direct.isNotEmpty) return direct;
+    final name = widget.searchName?.trim() ?? '';
+    if (name.isEmpty) return null;
+    final api = KugouApiClient();
+    if (!api.isLoggedIn) return null;
+    final keywords = name.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+    if (keywords.isEmpty) return null;
+    final candidates = await api.searchPlaylists(keywords, pagesize: 20);
+    if (candidates == null || candidates.isEmpty) return null;
+    KugouPlaylistBrief? exact;
+    for (final c in candidates) {
+      final n = c.name.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+      if (n == keywords) {
+        exact = c;
+        break;
+      }
+    }
+    final picked = exact ?? candidates.first;
+    return picked.globalCollectionId ?? picked.id;
   }
 
   /// 从 /playlist/similar 响应中自适应提取相似歌单列表。

@@ -106,6 +106,8 @@ class ControlledAudioService {
     double? loudnessPeakDb,
     Duration? initialPosition,
     dynamic tag,
+    Object? cacheFile,
+    Map<String, String>? headers,
   }) {
     sourceInitialPositions.add(initialPosition);
     final error = nextSetUrlError;

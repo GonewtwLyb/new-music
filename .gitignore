@@ -1,0 +1,39 @@
+# ---- Flutter / Dart 构建缓存与生成文件 ----
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+*.iml
+
+# ---- IDE / 本地工作区 ----
+.idea/
+.vscode/
+*.suo
+*.user
+
+# ---- 运行日志与 JVM 崩溃转储 ----
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# ---- Gradle 构建缓存（含 third_party 内置插件）----
+.gradle/
+!gradle/wrapper/gradle-wrapper.jar
+
+# ---- Rust 构建产物 ----
+kugou_api_server/rust/target/
+
+# ---- 本地敏感/机器相关配置 ----
+android/local.properties
+android/key.properties
+**/*.keystore
+**/*.jks
+key.properties
+**/keystore.properties
+
+# ---- Windows 生成物 ----
+windows/flutter/ephemeral/
+
+# ---- 本地工具状态 ----
+.md3/

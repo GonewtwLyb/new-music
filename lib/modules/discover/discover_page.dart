@@ -318,6 +318,8 @@ class _DiscoverPageState extends State<DiscoverPage>
     if (!mounted) return; // 页面已销毁则放弃，避免访问 context 触发 null check 崩溃
     final kugou = context.read<KugouProvider>();
     final hasExistingData = kugou.hasLoadedDiscoverData;
+    // 未登录酷狗时不请求私人 FM：该区块在界面上已隐藏，避免无谓请求与失败态。
+    final loggedIn = kugou.isLoggedIn;
     // 私人 FM 不跟着刷新走。它背后是流式接口（`action=play`，「给我下一批」），
     // 每次请求返回的都是不同的一批歌，而发现页的 FM 卡片直接渲染列表第一首。
     // 跟着下拉刷新就会静默换掉卡上显示的、甚至正在播的那首歌：卡片与播放器
@@ -325,7 +327,7 @@ class _DiscoverPageState extends State<DiscoverPage>
     // normal/0，用户停在「探索」「小众」时内容还会被换成「红心」档的。
     // 所以只在手上一首都没有时补一次，之后换歌只由用户自己触发
     // （切档位 / 完整 FM 页）。
-    final needsPersonalFm = kugou.personalFmSongs.isEmpty;
+    final needsPersonalFm = loggedIn && kugou.personalFmSongs.isEmpty;
     // 已有数据时直接展示，后台静默刷新
     if (!hasExistingData) {
       setState(() {
@@ -400,6 +402,13 @@ class _DiscoverPageState extends State<DiscoverPage>
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    // 未登录酷狗时隐藏「私人 FM / 电台」区块（内容依赖账号个性化流）。
+    final visibleConfig = context.watch<KugouProvider>().isLoggedIn
+        ? _sectionConfig
+        : DiscoverSectionConfig(
+            order: _sectionConfig.order,
+            hidden: {..._sectionConfig.hidden, DiscoverSection.personalFm},
+          );
 
     return Scaffold(
       appBar: ScrollAwareAppBar(
@@ -443,7 +452,7 @@ class _DiscoverPageState extends State<DiscoverPage>
           controller: _scrollController,
           slivers: [
             DiscoverSectionsSliver(
-              config: _sectionConfig,
+              config: visibleConfig,
               onEdit: _showSectionEditor,
               // 只在「全部拉完仍一首都没有」时整页兜底；加载中（含三轮重试
               // 间隙）由骨架占位，不让错误态在重试间隙抢显示。

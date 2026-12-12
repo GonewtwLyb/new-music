@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../downloads/download_manager_page.dart';
 import '../update/release_version.dart';
 import '../update/update_web_links.dart';
 import '../../core/services/usb_audio_service.dart';
@@ -7225,6 +7226,15 @@ class _SettingsPageState extends State<SettingsPage>
           ),
         ),
         _buildGroupLabel('存储维护', colorScheme),
+        // search: 下载 管理 已下载 歌曲
+        ListTile(
+          title: const Text('下载管理'),
+          subtitle: const Text('查看已下载歌曲、删除或清空'),
+          leading: Icon(Icons.download_outlined, color: colorScheme.primary),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const DownloadManagerPage()),
+          ),
+        ),
         // search: 缓存 清除
         ListTile(
           title: const Text('清除缓存'),

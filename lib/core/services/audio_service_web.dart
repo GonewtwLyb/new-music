@@ -142,6 +142,8 @@ class AudioService {
     double? loudnessPeakDb,
     Duration? initialPosition,
     dynamic tag,
+    Object? cacheFile,
+    Map<String, String>? headers,
   }) async {
     final blobUrl = await _fetchAudioBlob(url);
     // 与 io 端同口径：定位交给平台层，避免「加载后 seek」的竞态
@@ -153,7 +155,7 @@ class AudioService {
   }
 
   Future<void> setPlaylist(
-    List<UriAudioSource> sources, {
+    List<AudioSource> sources, {
     int startIndex = 0,
     Duration? initialPosition,
   }) async {
@@ -161,13 +163,7 @@ class AudioService {
     if (sources.isNotEmpty) {
       final List<AudioSource> blobSources = [];
       for (final source in sources) {
-        try {
-          final originalUrl = source.uri.toString();
-          final blobUrl = await _fetchAudioBlob(originalUrl);
-          blobSources.add(AudioSource.uri(Uri.parse(blobUrl), tag: source.tag));
-        } catch (e) {
-          blobSources.add(source);
-        }
+        blobSources.add(await _asWebBlobSource(source));
       }
       _playlistSource.addAll(blobSources);
     }
@@ -182,33 +178,32 @@ class AudioService {
     );
   }
 
-  Future<void> addAudioSource(UriAudioSource source) async {
-    final blobUrl = await _fetchAudioBlob(source.uri.toString());
-    await _playlistSource.add(
-      AudioSource.uri(Uri.parse(blobUrl), tag: source.tag),
-    );
+  /// 把任意 AudioSource 转成浏览器可播的 blob 源；非 UriAudioSource 原样返回。
+  Future<AudioSource> _asWebBlobSource(AudioSource source) async {
+    if (source is! UriAudioSource) return source;
+    try {
+      final blobUrl = await _fetchAudioBlob(source.uri.toString());
+      return AudioSource.uri(Uri.parse(blobUrl), tag: source.tag);
+    } catch (_) {
+      return source;
+    }
   }
 
-  Future<void> addAllAudioSources(List<UriAudioSource> sources) async {
+  Future<void> addAudioSource(AudioSource source) async {
+    await _playlistSource.add(await _asWebBlobSource(source));
+  }
+
+  Future<void> addAllAudioSources(List<AudioSource> sources) async {
     final List<AudioSource> blobSources = [];
     for (final source in sources) {
-      try {
-        final blobUrl = await _fetchAudioBlob(source.uri.toString());
-        blobSources.add(AudioSource.uri(Uri.parse(blobUrl), tag: source.tag));
-      } catch (e) {
-        blobSources.add(source);
-      }
+      blobSources.add(await _asWebBlobSource(source));
     }
     await _playlistSource.addAll(blobSources);
   }
 
   /// 在指定位置插入音频源，不打断当前播放。
-  Future<void> insertAudioSourceAt(int index, UriAudioSource source) async {
-    final blobUrl = await _fetchAudioBlob(source.uri.toString());
-    await _playlistSource.insert(
-      index,
-      AudioSource.uri(Uri.parse(blobUrl), tag: source.tag),
-    );
+  Future<void> insertAudioSourceAt(int index, AudioSource source) async {
+    await _playlistSource.insert(index, await _asWebBlobSource(source));
   }
 
   Future<void> setSpeed(double speed) async {
@@ -301,6 +296,8 @@ UriAudioSource createAudioSource({
   String? album,
   Uri? artUri,
   Map<String, String>? headers,
+  // Web 浏览器不支持文件级音频缓存，参数仅为与 io 端签名对齐，忽略即可。
+  Object? cacheFile,
 }) {
   return AudioSource.uri(
     Uri.parse(url),

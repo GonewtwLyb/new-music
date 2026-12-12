@@ -26,10 +26,14 @@ class SourceModeProvider extends ChangeNotifier {
 
   SourceMode _mode = SourceMode.kugou;
   bool _fallbackEnabled = true;
+  bool _showSourceBadge = true;
+  UrlCacheStrategy _urlCacheStrategy = UrlCacheStrategy.instant;
 
   SourceMode get mode => _mode;
   bool get isScriptMode => _mode == SourceMode.script;
   bool get fallbackEnabled => _fallbackEnabled;
+  bool get showSourceBadge => _showSourceBadge;
+  UrlCacheStrategy get urlCacheStrategy => _urlCacheStrategy;
 
   void _sync() {
     var changed = false;
@@ -39,6 +43,14 @@ class SourceModeProvider extends ChangeNotifier {
     }
     if (_fallbackEnabled != manager.fallbackEnabled) {
       _fallbackEnabled = manager.fallbackEnabled;
+      changed = true;
+    }
+    if (_showSourceBadge != manager.showSourceBadge) {
+      _showSourceBadge = manager.showSourceBadge;
+      changed = true;
+    }
+    if (_urlCacheStrategy != manager.urlCacheStrategy) {
+      _urlCacheStrategy = manager.urlCacheStrategy;
       changed = true;
     }
     if (changed) notifyListeners();
@@ -51,6 +63,16 @@ class SourceModeProvider extends ChangeNotifier {
 
   Future<void> setFallbackEnabled(bool value) async {
     await manager.setFallbackEnabled(value);
+    _sync();
+  }
+
+  Future<void> setUrlCacheStrategy(UrlCacheStrategy value) async {
+    await manager.setUrlCacheStrategy(value);
+    _sync();
+  }
+
+  Future<void> setShowSourceBadge(bool value) async {
+    await manager.setShowSourceBadge(value);
     _sync();
   }
 

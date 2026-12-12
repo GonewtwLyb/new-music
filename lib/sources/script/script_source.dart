@@ -35,6 +35,14 @@ class ScriptSource implements MusicSource {
   SourceHealth _last = SourceHealth.unknown();
   Future<void>? _readyFuture;
 
+  /// 连续取链失败计数，达到阈值后重新探测能力（脚本可能延迟注册函数 / 恢复）。
+  int _urlFailStreak = 0;
+  bool _reprobing = false;
+
+  /// 单次取链总时间预算：多级降档共享，超过即停止继续降档，
+  /// 保证整条降档链总耗时落在上层 resolve 超时之内，不会让上层先行超时悬挂。
+  static const Duration _urlBudget = Duration(seconds: 22);
+
   /// 是否为落雪（LX）自定义音源。
   bool get isLx => _lxMode;
 
@@ -97,6 +105,28 @@ class ScriptSource implements MusicSource {
   Future<void> prepare() async {
     _code = await _repository.readCode(manifest.id);
   }
+
+  // 仅用于纯 Dart 单测（不依赖引擎/插件）暴露的内部逻辑，逻辑本身不在此处分支。
+  @visibleForTesting
+  static List<String> legacyQualityCodesForTest(String requested) =>
+      _legacyQualityCodes(requested);
+
+  @visibleForTesting
+  List<String> lxCandidateQualitiesForTest(AudioQuality want, String key) =>
+      _lxCandidateQualities(want, key);
+
+  @visibleForTesting
+  String lxQualityForTest(AudioQuality want, String key) =>
+      _lxQuality(want, key);
+
+  @visibleForTesting
+  void applyProbeForTest(Map<String, dynamic> probe) => _applyProbe(probe);
+
+  @visibleForTesting
+  bool get isLxForTest => _lxMode;
+
+  @visibleForTesting
+  Set<Cap> get runtimeCapsForTest => _runtimeCaps;
 
   Future<void> _ensureEngine() async {
     if (_engine != null) return;
@@ -270,24 +300,53 @@ class ScriptSource implements MusicSource {
     await ensureReady();
     if (_lxMode) return _lxGetSongUrl(song, want);
     final info = SongIdentity.fromSong(song).toScriptInfo(_scriptSource);
-    final raw = await _invokeAny(
-      const ['getMusicUrl', 'musicUrl'],
-      [info, want.scriptQuality],
-    );
+    // 同脚本内逐级降档：flac24bit→flac→320→128，拿不到再交给上层跨源回落。
+    final budget = Stopwatch()..start();
+    for (final code in _legacyQualityCodes(want.scriptQuality)) {
+      if (budget.elapsed > _urlBudget) break;
+      dynamic raw;
+      try {
+        raw = await _invokeAny(
+          const ['getMusicUrl', 'musicUrl'],
+          [info, code],
+        );
+      } on SourceException catch (e) {
+        if (_isTooManyRequests(e)) rethrow;
+        continue;
+      }
+      final resolved = _urlFromLegacyRaw(raw, code);
+      if (resolved != null && resolved.url.isNotEmpty) {
+        _urlFailStreak = 0;
+        return resolved;
+      }
+    }
+    await _onUrlFailure();
+    return null;
+  }
+
+  /// 历史脚本音质代号，从所选往上对齐后逐级向下。
+  static List<String> _legacyQualityCodes(String requested) {
+    const order = ['128', '320', 'flac', 'flac24bit'];
+    final index = order.indexOf(requested);
+    if (index < 0) return [requested];
+    return order.sublist(0, index + 1).reversed.toList();
+  }
+
+  ResolvedUrl? _urlFromLegacyRaw(dynamic raw, String code) {
     if (raw == null) return null;
     if (raw is String) {
       return raw.isEmpty
           ? null
-          : ResolvedUrl.fromCode(url: raw, code: want.scriptQuality);
+          : ResolvedUrl.fromCode(url: raw, code: code);
     }
     if (raw is Map) {
       final map = Map<String, dynamic>.from(raw);
       final url = _str(map['url'] ?? map['play_url'] ?? map['data']);
       if (url.isEmpty) return null;
-      final code = _str(map['quality'] ?? map['type']);
+      final actual = _str(map['quality'] ?? map['type']);
       return ResolvedUrl.fromCode(
         url: url,
-        code: code.isEmpty ? want.scriptQuality : code,
+        code: actual.isEmpty ? code : actual,
         isTrial: map['isTrial'] == true,
         headers: _stringMap(map['headers']),
       );
@@ -459,8 +518,42 @@ class ScriptSource implements MusicSource {
   Future<ResolvedUrl?> _lxGetSongUrl(Song song, AudioQuality want) async {
     final key = _lxSourceKey(song);
     if (key == null || !_lxSources.containsKey(key)) return null;
-    final quality = _lxQuality(want, key);
-    final raw = await _lxInvoke('musicUrl', key, song, quality: quality);
+    // 在该源声明的音质内，从所选逐级向下尝试（flac24bit→flac→320k→128k）。
+    final budget = Stopwatch()..start();
+    for (final quality in _lxCandidateQualities(want, key)) {
+      if (budget.elapsed > _urlBudget) break;
+      dynamic raw;
+      try {
+        raw = await _lxInvoke('musicUrl', key, song, quality: quality);
+      } on SourceException catch (e) {
+        if (_isTooManyRequests(e)) rethrow;
+        continue;
+      }
+      final resolved = _lxUrlFromRaw(raw, quality);
+      if (resolved != null && resolved.url.isNotEmpty) {
+        _urlFailStreak = 0;
+        return resolved;
+      }
+    }
+    await _onUrlFailure();
+    return null;
+  }
+
+  /// 落雪降档候选：从 _lxQuality 选出的可用档位起，按可用集合向下排。
+  List<String> _lxCandidateQualities(AudioQuality want, String key) {
+    final requested = _lxQuality(want, key);
+    final available = _lxSourceQualitys(key);
+    const order = ['128k', '320k', 'flac', 'flac24bit'];
+    final index = order.indexOf(requested);
+    if (available.isEmpty || index < 0) return [requested];
+    final result = <String>[];
+    for (var i = index; i >= 0; i--) {
+      if (available.contains(order[i])) result.add(order[i]);
+    }
+    return result.isEmpty ? [requested] : result;
+  }
+
+  ResolvedUrl? _lxUrlFromRaw(dynamic raw, String quality) {
     if (raw == null) return null;
     if (raw is String) {
       final url = raw.trim();
@@ -479,6 +572,36 @@ class ScriptSource implements MusicSource {
       );
     }
     return null;
+  }
+
+  static bool _isTooManyRequests(Object e) {
+    final text = e.toString().toLowerCase();
+    return text.contains('429') ||
+        text.contains('toomanyrequests') ||
+        text.contains('too many requests') ||
+        text.contains('请求过于频繁') ||
+        text.contains('rate limit');
+  }
+
+  /// 取链失败累计：连续失败达到阈值时重新探测能力并刷新，给脚本恢复机会。
+  Future<void> _onUrlFailure() async {
+    _urlFailStreak++;
+    if (_urlFailStreak < 3 || _reprobing) return;
+    final engine = _engine;
+    if (engine == null) return;
+    _reprobing = true;
+    try {
+      final probe = await engine.probe();
+      _lxMode = false;
+      _lxSources = const {};
+      _applyProbe(probe);
+      _urlFailStreak = 0;
+      debugPrint('[ScriptSource] 连续取链失败后重新探测能力完成');
+    } catch (e) {
+      debugPrint('[ScriptSource] 重新探测失败: $e');
+    } finally {
+      _reprobing = false;
+    }
   }
 
   Future<dynamic> _lxInvoke(

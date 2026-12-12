@@ -2019,6 +2019,7 @@ class SettingsRepository {
   static const String _keySourceMode = 'settings_source_mode';
   static const String _keyActiveScriptId = 'settings_script_source_id';
   static const String _keyScriptFallback = 'settings_script_fallback_kugou';
+  static const String _keyScriptUrlCache = 'settings_script_url_cache';
 
   Future<String> getSourceMode() async {
     final prefs = await SharedPreferences.getInstance();
@@ -2049,6 +2050,48 @@ class SettingsRepository {
   Future<void> setScriptFallbackToKugou(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyScriptFallback, value);
+  }
+
+  /// 脚本取链 URL 缓存策略：instant / shortTtl / disk，默认 instant。
+  Future<String> getScriptUrlCacheStrategy() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_keyScriptUrlCache) ?? 'instant';
+  }
+
+  Future<void> setScriptUrlCacheStrategy(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyScriptUrlCache, value);
+  }
+
+  /// 换源模式下载音质（AudioQuality.value）；空表示跟随当前音源最高音质。
+  static const String _keyDownloadQuality = 'settings_download_quality';
+
+  Future<String?> getDownloadQuality() async {
+    final prefs = await SharedPreferences.getInstance();
+    final value = prefs.getString(_keyDownloadQuality);
+    return value == null || value.isEmpty ? null : value;
+  }
+
+  Future<void> setDownloadQuality(String? value) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (value == null || value.isEmpty) {
+      await prefs.remove(_keyDownloadQuality);
+    } else {
+      await prefs.setString(_keyDownloadQuality, value);
+    }
+  }
+
+  /// 播放页是否展示当前歌曲的音源信息（平台 / 脚本 / 缓存策略）。
+  static const String _keyShowSourceBadge = 'settings_show_source_badge';
+
+  Future<bool> getShowSourceBadge() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyShowSourceBadge) ?? true;
+  }
+
+  Future<void> setShowSourceBadge(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyShowSourceBadge, value);
   }
 
   // ===== 主页 Tab 配置 =====

@@ -6,12 +6,13 @@ list(APPEND FLUTTER_PLUGIN_LIST
   connectivity_plus
   dynamic_color
   file_selector_windows
+  flutter_js
   flutter_secure_storage_windows
   just_audio_windows
   permission_handler_windows
   record_windows
-  share_plus
   url_launcher_windows
+  share_plus
   video_player_win
 )
 

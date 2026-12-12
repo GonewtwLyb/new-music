@@ -3,10 +3,15 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/services/song_download_service.dart';
+import '../../core/source/audio_file_cache_service.dart';
 import '../../core/source/music_source.dart';
+import '../../core/source/quality_map.dart';
+import '../../core/source/script_media_cache_service.dart';
 import '../../core/source/source_capabilities.dart';
 import '../../core/source/source_manager.dart';
 import '../../core/source/source_mode_provider.dart';
+import '../../data/repositories/settings_repository.dart';
 import '../../sources/script/script_models.dart';
 
 /// 音源管理页：模式切换、脚本导入/启用/测试/删除、能力总览。
@@ -23,11 +28,112 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
   List<ScriptManifest> _scripts = const [];
   bool _busy = false;
   String? _activeId;
+  int _audioCacheBytes = 0;
+  int _audioMaxBytes = AudioFileCacheService.kDefaultMaxBytes;
+  String? _downloadQuality;
+  String _downloadDir = '';
+  int _coverCacheBytes = 0;
+  int _lyricCacheBytes = 0;
 
   @override
   void initState() {
     super.initState();
     _reload();
+    _loadAudioCache();
+    _loadDownloadSettings();
+    _loadMediaCache();
+  }
+
+  Future<void> _loadDownloadSettings() async {
+    final quality = await SettingsRepository().getDownloadQuality();
+    String dir = '';
+    try {
+      dir = await SongDownloadService.targetDirectoryPath();
+    } catch (_) {
+      // 目录解析失败时不影响其他设置展示。
+    }
+    if (!mounted) return;
+    setState(() {
+      _downloadQuality = quality;
+      _downloadDir = dir;
+    });
+  }
+
+  Future<void> _loadMediaCache() async {
+    final svc = ScriptMediaCacheService.instance;
+    await svc.ensureInit();
+    final cover = await svc.coverSizeBytes();
+    final lyric = await svc.lyricSizeBytes();
+    if (!mounted) return;
+    setState(() {
+      _coverCacheBytes = cover;
+      _lyricCacheBytes = lyric;
+    });
+  }
+
+  Future<void> _setDownloadQuality(String? value) async {
+    await SettingsRepository().setDownloadQuality(value);
+    if (!mounted) return;
+    setState(() => _downloadQuality = value);
+  }
+
+  Future<void> _clearCovers() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ScriptMediaCacheService.instance.clearCovers();
+      await _loadMediaCache();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _clearLyrics() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ScriptMediaCacheService.instance.clearLyrics();
+      await _loadMediaCache();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _loadAudioCache() async {
+    final svc = AudioFileCacheService.instance;
+    await svc.ensureInit();
+    if (!mounted) return;
+    setState(() {
+      _audioMaxBytes = svc.maxBytes;
+      _audioCacheBytes = -1; // 标记加载中，由后续 await 赋值
+    });
+    final size = await svc.cacheSizeBytes();
+    if (!mounted) return;
+    setState(() => _audioCacheBytes = size);
+  }
+
+  Future<void> _clearAudioCache() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await AudioFileCacheService.instance.clearAll();
+      await _loadAudioCache();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 0) return '计算中…';
+    if (bytes < 1024) return '$bytes B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    double v = bytes / 1024;
+    int i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return '${v.toStringAsFixed(v >= 100 ? 0 : 1)} ${units[i]}';
   }
 
   Future<void> _reload() async {
@@ -102,6 +208,24 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
               ),
             ),
             const SizedBox(height: 8),
+            _urlCacheCard(modeProvider, cs),
+            const SizedBox(height: 12),
+            _downloadSettingsCard(cs),
+            const SizedBox(height: 12),
+            _mediaCacheCard(cs),
+            const SizedBox(height: 12),
+            _audioCacheCard(cs),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('播放页显示音源标识'),
+              subtitle: const Text('显示当前歌曲的平台、缓存策略与脚本/酷狗来源'),
+              value: modeProvider.showSourceBadge,
+              onChanged: (value) => _run(
+                () => modeProvider.setShowSourceBadge(value),
+              ),
+            ),
+            const SizedBox(height: 12),
             _scriptSection(cs),
             const SizedBox(height: 12),
             _capabilityCard(cs),
@@ -149,6 +273,225 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _urlCacheCard(SourceModeProvider provider, ColorScheme cs) {
+    final strategy = provider.urlCacheStrategy;
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('取链缓存', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            const Text(
+              '脚本直链有时效，按你的偏好选择策略：',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            SegmentedButton<UrlCacheStrategy>(
+              segments: UrlCacheStrategy.values
+                  .map(
+                    (s) => ButtonSegment(value: s, label: Text(s.label)),
+                  )
+                  .toList(),
+              selected: {strategy},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) => _run(
+                () => provider.setUrlCacheStrategy(selection.first),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              switch (strategy) {
+                UrlCacheStrategy.instant =>
+                  '重播/切回同一首直接秒开，进程结束即失效。',
+                UrlCacheStrategy.shortTtl =>
+                  '同一首 10 分钟内秒开，超时重新取链，规避直链过期。',
+                UrlCacheStrategy.disk =>
+                  '把取到的直链存到本地，重启后仍可秒开（落雪风格）。',
+              },
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _audioCacheCard(ColorScheme cs) {
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('音频缓存（离线播放）',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            const Text(
+              '换源模式下所有平台的歌曲边播边缓存整曲音频（含酷狗官方），'
+              '下次直接播放本地文件、无需联网。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Text('已占用'),
+                const SizedBox(width: 8),
+                Text(
+                  _formatBytes(_audioCacheBytes),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: _busy ? null : _clearAudioCache,
+                  child: const Text('清除'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Text('容量上限'),
+                const Spacer(),
+                DropdownButton<int>(
+                  value: AudioFileCacheService.maxBytesOptions
+                          .contains(_audioMaxBytes)
+                      ? _audioMaxBytes
+                      : AudioFileCacheService.kDefaultMaxBytes,
+                  underline: const SizedBox.shrink(),
+                  items: AudioFileCacheService.maxBytesOptions
+                      .map(
+                        (b) => DropdownMenuItem(
+                          value: b,
+                          child: Text(_formatBytes(b)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: _busy
+                      ? null
+                      : (value) async {
+                          if (value == null) return;
+                          await AudioFileCacheService.instance
+                              .setMaxBytes(value);
+                          await _loadAudioCache();
+                        },
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _downloadSettingsCard(ColorScheme cs) {
+    final maxQuality = _manager.maxSupportedQuality;
+    final items = <DropdownMenuItem<String?>>[
+      DropdownMenuItem(
+        value: null,
+        child: Text('跟随音源最高（${maxQuality.label}）'),
+      ),
+      ...AudioQuality.values.map(
+        (q) => DropdownMenuItem<String?>(value: q.value, child: Text(q.label)),
+      ),
+    ];
+    final selected =
+        items.any((item) => item.value == _downloadQuality) ? _downloadQuality : null;
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('下载设置', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            const Text(
+              '单曲与批量下载使用的音质；未选择时跟随当前音源最高音质。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Text('下载音质'),
+                const Spacer(),
+                DropdownButton<String?>(
+                  value: selected,
+                  underline: const SizedBox.shrink(),
+                  items: items,
+                  onChanged: (value) => _setDownloadQuality(value),
+                ),
+              ],
+            ),
+            if (_downloadDir.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const Text('保存位置', style: TextStyle(fontSize: 12)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _downloadDir,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _mediaCacheCard(ColorScheme cs) {
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('媒体缓存', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            const Text(
+              '封面与歌词会缓存到本地，重播秒开并可离线显示。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            _cacheRow('封面缓存', _coverCacheBytes, _busy ? null : _clearCovers),
+            const SizedBox(height: 4),
+            _cacheRow('歌词缓存', _lyricCacheBytes, _busy ? null : _clearLyrics),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cacheRow(String label, int bytes, VoidCallback? onClear) {
+    return Row(
+      children: [
+        Text(label),
+        const SizedBox(width: 8),
+        Text(
+          _formatBytes(bytes),
+          style: const TextStyle(fontWeight: FontWeight.w600),
+        ),
+        const Spacer(),
+        TextButton(onPressed: onClear, child: const Text('清除')),
+      ],
     );
   }
 
@@ -235,6 +578,11 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
             Text('已导入音源', style: Theme.of(context).textTheme.titleMedium),
             const Spacer(),
             TextButton.icon(
+              onPressed: _busy ? null : _showOnlineImportSheet,
+              icon: const Icon(Icons.cloud_download_outlined),
+              label: const Text('在线导入'),
+            ),
+            TextButton.icon(
               onPressed: _busy
                   ? null
                   : () => _run(() async {
@@ -252,7 +600,7 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
             padding: const EdgeInsets.symmetric(vertical: 24),
             child: Center(
               child: Text(
-                '还没有脚本。点右上角「导入」粘贴代码，或从文件选择 .js。',
+                '还没有脚本。点「在线导入」填链接，或「从文件导入」选择 .js，也可粘贴代码。',
                 style: Theme.of(context).textTheme.bodySmall,
                 textAlign: TextAlign.center,
               ),
@@ -327,6 +675,8 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
                 switch (value) {
                   case 'test':
                     _test(script.id);
+                  case 'edit':
+                    _showImportSheet(editing: script);
                   case 'delete':
                     _confirmDelete(script);
                   case 'toggle':
@@ -340,6 +690,7 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
               },
               itemBuilder: (context) => [
                 const PopupMenuItem(value: 'test', child: Text('测试连接')),
+                const PopupMenuItem(value: 'edit', child: Text('编辑')),
                 PopupMenuItem(
                   value: 'toggle',
                   child: Text(script.enabled ? '停用' : '启用'),
@@ -440,9 +791,46 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
     }
   }
 
-  Future<void> _showImportSheet() async {
-    final controller = TextEditingController();
-    final fileNameController = TextEditingController(text: 'my-source.js');
+  /// 导入后对比「脚本声明能力」与「引擎实测能力」，差异较大时提示用户。
+  ///
+  /// 落雪风格源常在注释里声明 search/rank 等目录能力，但实际只提供
+  /// 取链/歌词/封面，目录请求仍由酷狗兜底；提示可避免误以为已生效。
+  Future<void> _showCapabilityDiff() async {
+    final declared = _manager.scriptDeclaredCapabilities;
+    final probed = await _manager.ensureScriptProbedCapabilities();
+    if (!mounted) return;
+    final missing = declared.difference(probed);
+    final extra = probed.difference(declared);
+    if (missing.isEmpty && extra.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('能力探测结果'),
+        content: Text(
+          [
+            '脚本声明能力：${declared.map((c) => c.label).join('、')}',
+            '实测可用能力：${probed.isEmpty ? '无（仅取链）' : probed.map((c) => c.label).join('、')}',
+            if (missing.isNotEmpty)
+              '声明但未生效：${missing.map((c) => c.label).join('、')}'
+                  '（将由酷狗兜底）',
+            if (extra.isNotEmpty)
+              '未声明但检测到：${extra.map((c) => c.label).join('、')}',
+          ].join('\n'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 在线导入（参考落雪）：填音源 URL，抓取并导入。
+  /// 链接可直接返回 .js 源码，也可返回 JSON 订阅列表（自动逐个导入）。
+  Future<void> _showOnlineImportSheet() async {
+    final urlController = TextEditingController();
 
     await showModalBottomSheet<void>(
       context: context,
@@ -461,7 +849,96 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '导入 JS 音源',
+                '在线导入音源',
+                style: Theme.of(sheetContext).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                '粘贴音源脚本的 http/https 链接。若为落雪风格 JSON 订阅列表，'
+                '将逐个抓取其中的脚本导入。',
+                style: TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: urlController,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  labelText: '音源链接',
+                  hintText: 'https://example.com/source.js',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FilledButton.icon(
+                  onPressed: () async {
+                    final url = urlController.text.trim();
+                    if (url.isEmpty) return;
+                    Navigator.of(sheetContext).pop();
+                    await _run(() async {
+                      final imported = await _manager.importScriptFromUrl(url);
+                      if (imported.isEmpty) return;
+                      await _showCapabilityDiff();
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('已导入 ${imported.length} 个音源')),
+                        );
+                      }
+                    });
+                  },
+                  icon: const Icon(Icons.cloud_download_outlined),
+                  label: const Text('导入'),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    urlController.dispose();
+  }
+
+  Future<void> _showImportSheet({ScriptManifest? editing}) async {
+    // 编辑模式：先读出原脚本正文与文件名预填，读取失败直接提示返回。
+    String initialCode = '';
+    String initialFileName = 'my-source.js';
+    if (editing != null) {
+      try {
+        initialCode = await _manager.getScriptCode(editing.id);
+        initialFileName = editing.fileName;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(e.toString())),
+          );
+        }
+        return;
+      }
+    }
+    if (!mounted) return;
+    final controller = TextEditingController(text: initialCode);
+    final fileNameController = TextEditingController(text: initialFileName);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) {
+        return Padding(
+          padding: EdgeInsets.only(
+            left: 16,
+            right: 16,
+            top: 16,
+            bottom: MediaQuery.viewInsetsOf(sheetContext).bottom + 16,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                editing == null ? '导入 JS 音源' : '编辑音源',
                 style: Theme.of(sheetContext).textTheme.titleLarge,
               ),
               const SizedBox(height: 8),
@@ -494,43 +971,56 @@ class _SourceSettingsPageState extends State<SourceSettingsPage> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () async {
-                        Navigator.of(sheetContext).pop();
-                        await _run(() async {
-                          final manifest =
-                              await _manager.importScriptFromFile();
-                          if (manifest != null) {
-                            await _manager.activateScript(manifest.id);
-                          }
-                        });
-                      },
-                      icon: const Icon(Icons.file_open_outlined),
-                      label: const Text('从文件导入'),
+                  if (editing == null) ...[
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          Navigator.of(sheetContext).pop();
+                          await _run(() async {
+                            final manifest =
+                                await _manager.importScriptFromFile();
+                            if (manifest != null) {
+                              await _manager.activateScript(manifest.id);
+                            }
+                          });
+                        },
+                        icon: const Icon(Icons.file_open_outlined),
+                        label: const Text('从文件导入'),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
+                    const SizedBox(width: 12),
+                  ],
                   Expanded(
                     child: FilledButton.icon(
                       onPressed: () async {
                         final code = controller.text.trim();
                         if (code.isEmpty) return;
+                        final fileName = fileNameController.text.trim().isEmpty
+                            ? (editing?.fileName ?? 'my-source.js')
+                            : fileNameController.text.trim();
                         Navigator.of(sheetContext).pop();
                         await _run(() async {
+                          if (editing != null) {
+                            final manifest = await _manager.editScript(
+                              oldId: editing.id,
+                              code: code,
+                              fileName: fileName,
+                            );
+                            if (manifest != null) await _showCapabilityDiff();
+                            return;
+                          }
                           final manifest = await _manager.importScript(
                             code: code,
-                            fileName: fileNameController.text.trim().isEmpty
-                                ? 'my-source.js'
-                                : fileNameController.text.trim(),
+                            fileName: fileName,
                           );
                           if (manifest != null) {
                             await _manager.activateScript(manifest.id);
+                            await _showCapabilityDiff();
                           }
                         });
                       },
                       icon: const Icon(Icons.save_outlined),
-                      label: const Text('保存并启用'),
+                      label: Text(editing == null ? '保存并启用' : '保存'),
                     ),
                   ),
                 ],

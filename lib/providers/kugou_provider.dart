@@ -14,6 +14,7 @@ import '../services/kugou_api/kugou_api_client.dart';
 import '../services/kugou_api/lyric_lookup_result.dart';
 import '../services/kugou_api/kugou_models.dart';
 import '../core/source/music_source.dart';
+import '../core/source/script_media_cache_service.dart';
 import '../core/source/song_identity.dart';
 import '../core/source/source_capabilities.dart';
 import '../core/source/source_manager.dart';
@@ -1302,8 +1303,27 @@ class KugouProvider extends ChangeNotifier {
   }) async {
     // 换源模式：歌词由落雪内置平台原生获取，自定义脚本只负责播放链接。
     // 非 LX 歌曲 id 会立即返回 null，不产生额外请求。
+    final isScriptSongId = SongIdentity.tryParse(hash) != null;
+    // 脚本歌曲歌词优先读磁盘缓存：重复播放与离线时无需再次请求脚本/平台。
+    if (isScriptSongId && !forceRefresh) {
+      final cachedText =
+          await ScriptMediaCacheService.instance.cachedLyric(hash);
+      if (cachedText != null && cachedText.isNotEmpty) {
+        final lyric = KugouLyric(
+          content: cachedText,
+          decodedContent: cachedText,
+        );
+        _lyric = lyric;
+        _lyricSongId = hash;
+        notifyListeners();
+        return LyricLookupResult.found(lyric);
+      }
+    }
     final lxLyric = await lxLyricForSong(hash);
     if (lxLyric != null && lxLyric.isNotEmpty) {
+      if (isScriptSongId) {
+        unawaited(ScriptMediaCacheService.instance.cacheLyric(hash, lxLyric));
+      }
       final lyric = KugouLyric(
         content: lxLyric,
         decodedContent: lxLyric,
@@ -1318,6 +1338,11 @@ class KugouProvider extends ChangeNotifier {
       songName: songName,
     );
     if (scriptLyric != null && scriptLyric.isNotEmpty) {
+      if (isScriptSongId) {
+        unawaited(
+          ScriptMediaCacheService.instance.cacheLyric(hash, scriptLyric),
+        );
+      }
       final lyric = KugouLyric(
         content: scriptLyric,
         decodedContent: scriptLyric,

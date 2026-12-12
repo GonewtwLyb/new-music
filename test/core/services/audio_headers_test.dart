@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart' as just_audio;
 import 'package:md3music/core/services/audio_service_io.dart';
 import 'package:md3music/core/services/remote/playback_headers.dart';
 import 'package:md3music/core/services/remote/remote_storage_config.dart';
@@ -43,7 +44,8 @@ void main() {
         title: 'a',
         headers: const {'Authorization': 'Basic xxx'},
       );
-      expect(source.headers, {'Authorization': 'Basic xxx'});
+      expect((source as just_audio.UriAudioSource).headers,
+          {'Authorization': 'Basic xxx'});
     });
 
     test('未传 headers 时为 null', () {
@@ -52,7 +54,7 @@ void main() {
         url: 'http://127.0.0.1:5005/music/a.mp3',
         title: 'a',
       );
-      expect(source.headers, isNull);
+      expect((source as just_audio.UriAudioSource).headers, isNull);
     });
   });
 
