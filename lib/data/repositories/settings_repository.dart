@@ -912,9 +912,9 @@ class SettingsRepository {
   static final ValueNotifier<bool> skipOnPlaybackError =
       ValueNotifier<bool>(false);
 
-  /// 连续失败时最多自动切歌的曲目数（默认 3，范围 1-10）。
+  /// 连续失败上限：连续多首取不到播放链接时最多自动跳过的曲目数（默认 5，范围 1-10）。
   static final ValueNotifier<int> skipOnPlaybackErrorMax =
-      ValueNotifier<int>(3);
+      ValueNotifier<int>(5);
 
   Future<bool> getSkipOnPlaybackError() async {
     final prefs = await SharedPreferences.getInstance();
@@ -931,7 +931,7 @@ class SettingsRepository {
 
   Future<int> getSkipOnPlaybackErrorMax() async {
     final prefs = await SharedPreferences.getInstance();
-    final v = (prefs.getInt('settings_skip_on_playback_error_max') ?? 3)
+    final v = (prefs.getInt('settings_skip_on_playback_error_max') ?? 5)
         .clamp(1, 10);
     skipOnPlaybackErrorMax.value = v;
     return v;

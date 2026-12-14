@@ -11,8 +11,8 @@ import 'playback_duration_tracker.dart';
 /// 与同一切歌边沿驱动的另外两条链路的分工：
 /// - `ListenReportService`：CSCC 真实播放事件上报（仅在线歌，需登录，走网络）；
 /// - `PlayHistorySyncService`：云端播放历史上传（仅在线歌，需登录，走网络）；
-/// - 本服务：**本地库记账**，不区分在线/本地歌、不要求登录（未登录落空
-///   `user_id`），纯本地写入无网络依赖，失败仅日志不影响播放。
+/// - 本服务：**本地库记账**（归属用稳定本地 key，不要求登录），不区分在线/
+///   本地歌；纯本地、无网络依赖。
 ///
 /// 设计要点：
 /// 1. 单例，内部自持独立的 [PlaybackDurationTracker]（三条链路口径一致——
@@ -24,8 +24,9 @@ import 'playback_duration_tracker.dart';
 /// 4. 受「听歌统计记录」开关总控（默认开启，阶段G 接入）：镜像读法见
 ///    [recordingEnabled] —— 播放边沿同步读镜像不等 SharedPreferences，
 ///    首次使用时异步播种一次；
-/// 5. 单曲循环/自然播完不在此服务单独结算：段持续累计到切歌边沿或退出结算
-///    为止（净时长口径不变），end_reason 记为 `switched`/`stopped`。
+/// 5. 结算时机：自然播完由播放器在 completed 边沿显式 end（每首 1 次）；单曲
+///    循环每圈重播由播放器再 start 开新段（每圈各 1 次）；切歌/退出分别以
+///    `switched`/`stopped` 结算。
 class ListenStatsRecordService {
   ListenStatsRecordService({ListenStatsDb? db, PlaybackDurationTracker? tracker})
       : _dbOverride = db,

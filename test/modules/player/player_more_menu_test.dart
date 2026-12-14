@@ -1,8 +1,9 @@
 /// 「播放与输出」收口 + 播放速度归位的源码级防回归测试。
 ///
 /// 背景：投屏 / 音量 / 音质曾散在三处（⋯ 菜单的投屏格、菜单里的常驻音量条、
-/// 顶栏音质弹窗），现统一收进顶栏音质格打开的 `PlaybackCenterSheet`；
-/// 播放速度则从 ListTile 收进「定时关闭」同一行宫格。
+/// 顶栏音质弹窗），后统一收进 `PlaybackCenterSheet`；音质入口最终从顶栏移进
+/// 「更多」菜单（AM 版与 MD3 版完全统一）；播放速度则从 ListTile 收进「定时关闭」
+/// 同一行宫格。
 ///
 /// 这类"整块 UI 增删"在编译期不报错，只能靠 UI 截图或读代码发现，故用源码扫描
 /// 钉住结构（与 `song_info_entry_test.dart` / `platform_capabilities_test.dart`
@@ -26,28 +27,31 @@ void main() {
       late String source;
       setUp(() => source = activeSource(path));
 
-      test('顶栏音质格仍是音符图标 + 音质文案（顶栏样式未改）', () {
+      test('音质入口已收进「更多」菜单（顶栏不再有音质格）', () {
         expect(
-          RegExp(
-            r'TopBarTrailingSegment _qualityTopBarSegment[\s\S]*?icon: Icons\.music_note',
-          ).hasMatch(source),
-          isTrue,
-          reason: '顶栏要还原成原来的音符图标',
+          RegExp(r'_qualityTopBarSegment').hasMatch(source),
+          isFalse,
+          reason: '音质格已从顶栏拆除，统一收进更多菜单',
         );
         expect(
-          RegExp(r'label: playerProvider\.currentQualityLabel').hasMatch(source),
+          source.contains("title: const Text('音质')"),
           isTrue,
-          reason: '顶栏要继续显示当前音质',
+          reason: '更多菜单要有音质入口',
+        );
+        expect(
+          source.contains('currentQualityLabel'),
+          isTrue,
+          reason: '音质入口要继续显示当前音质',
         );
       });
 
-      test('顶栏音质格点开的是播放与输出面板', () {
+      test('音质入口点开的是播放与输出面板', () {
         expect(
           RegExp(
-            r'TopBarTrailingSegment _qualityTopBarSegment[\s\S]*?showPlaybackCenterSheet\(context\)',
+            r"title: const Text\('音质'\)[\s\S]*?showPlaybackCenterSheet\(rootContext\)",
           ).hasMatch(source),
           isTrue,
-          reason: '音质格是投屏/音量/音质三合一面板的唯一入口',
+          reason: '音质入口是投屏/音量/音质三合一面板的唯一入口',
         );
       });
 

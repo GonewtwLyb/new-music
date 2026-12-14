@@ -42,3 +42,7 @@ _shade.png
 验证_队列弹层可读.png
 _notif2.png
 验证_仅文字底栏.png
+
+# ---- Kotlin 编译器临时/沙箱文件（Gradle 构建产物，不需提交）----
+kotlin-compiler-*
+*.sandbox/

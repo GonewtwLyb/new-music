@@ -4064,16 +4064,13 @@ class _AmStyleFullPlayerState extends State<AmStyleFullPlayer>
               strip: () => _buildTabStrip(variant: PlayerTabStripVariant.dots),
               onWindowDrag: desktopWindowDrag ? _startWindowDrag : null,
             ),
-            // 顶栏尾部四件事：音质、睡眠定时、一起听、更多。
-            // 外层订阅 provider（模式/音质，低频），内层只订阅剩余时间通道（每秒走字），
+            // 顶栏尾部三件事：睡眠定时、一起听、更多（音质已收进「更多」菜单）。
+            // 外层订阅 provider（模式，低频），内层只订阅剩余时间通道（每秒走字），
             // 顶栏整体不跟着逐秒重建。有文案的几格共用**同一颗连体底色**（不再各垫
             // 一块），⋯ 在那层底色之外的裸图标：
             // 竖屏默认只露图标，点任意一枚擦出文案、**按到胶囊以外才收回**（不再有
             // 3 秒定时）；宽屏（与关掉「胶囊按钮收缩」时）文案常显、点一下就直接执行。
             // ⋯ 与长按恒为一步。TV 恒为常显一步。
-            // 音质那格标了 collapseOnlyWithPeers：只有睡眠/一起听也在场时才缩成音符，
-            // 单独一颗「♪」比「无损音质」难认，那时顶栏也有地方。
-            // 车机面板不带它 —— ~20% 宽的窄容器塞不下，徽章留在进度条那一行。
             ListenableBuilder(
               listenable: playerProvider,
               builder: (context, _) => ValueListenableBuilder<Duration?>(
@@ -4091,7 +4088,6 @@ class _AmStyleFullPlayerState extends State<AmStyleFullPlayer>
                   final listen = listenTogetherTopBarSegment(context);
                   return TopBarTrailingCapsule(
                     segments: [
-                      if (!widget.dockMode) ?_qualityTopBarSegment(playerProvider),
                       ?sleep,
                       ?listen,
                     ],
@@ -4130,25 +4126,6 @@ class _AmStyleFullPlayerState extends State<AmStyleFullPlayer>
     );
 
     return bar;
-  }
-
-  /// 顶栏尾部胶囊里的「音质」一格 —— 与睡眠定时、一起听、⋯ 共用同一颗连体背景。
-  ///
-  /// 语义与原独立徽章逐条对齐：本地歌曲屏蔽点击（`onTap` 给 null，胶囊据此让整格
-  /// 不响应也不出涟漪）；在线歌曲点开**播放与输出面板**（投屏 / 音量 / 音质同屏，
-  /// 面板底部就是四档音质），长按仍复用 [_showVolumeDialog]。
-  /// `collapseOnlyWithPeers` = 旁边还有睡眠/一起听时才缩成一颗音符。
-  TopBarTrailingSegment _qualityTopBarSegment(PlayerProvider playerProvider) {
-    final song = playerProvider.currentSong;
-    final isLocal = song is Song && !song.isOnline;
-    return TopBarTrailingSegment(
-      icon: Icons.music_note,
-      label: playerProvider.currentQualityLabel,
-      semanticsLabel: '播放与输出',
-      collapseOnlyWithPeers: true,
-      onTap: isLocal ? null : () => showPlaybackCenterSheet(context),
-      onLongPress: () => _showVolumeDialog(playerProvider),
-    );
   }
 
   /// AM v2 质量徽章 — 白色 15% 透明度背景 + StadiumBorder + 图标 + 文字。
@@ -5671,6 +5648,29 @@ class _AmStyleFullPlayerState extends State<AmStyleFullPlayer>
                       _pageNavigator(rootContext)?.push(
                         MaterialPageRoute(builder: (_) => const SongInfoPage()),
                       );
+                    },
+                  ),
+                // 音质入口：原先在顶栏尾部胶囊，现收进「更多」菜单（与 MD3 版一致）。
+                // 点击打开「播放与输出」面板（投屏/音量/音质三件事同屏）。
+                ListTile(
+                  leading: const Icon(Icons.music_note),
+                  title: const Text('音质'),
+                  trailing: Text(context.read<PlayerProvider>().currentQualityLabel),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    showPlaybackCenterSheet(rootContext);
+                  },
+                ),
+                // 发弹幕入口：原先在封面右下角的悬浮按钮，现收进「更多」菜单。
+                // 仅在线可发弹幕的歌曲、且未开启「只看弹幕」时出现（与原按钮口径一致）。
+                if (songDanmakuUsable(song) &&
+                    !SettingsRepository.songDanmakuReadOnly.value)
+                  ListTile(
+                    leading: const Icon(Icons.subtitles_outlined),
+                    title: const Text('发弹幕'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _openComposeSheet();
                     },
                   ),
                 // 音量：收进「播放与输出」面板（顶栏音质格进入），这里不再放常驻条。

@@ -1099,30 +1099,41 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         // 换源发生在自动续播时，Dart 层仍保持 playing=true；如果不保存这
         // 个播放意图，新源会进入 READY 但停在 pwr=false，进度看似继续而无声。
         final boolean shouldPlayWhenReady = player.getPlayWhenReady();
-        switch (processingState) {
-        case idle:
-            break;
-        case loading:
-            abortExistingConnection(false);
-            player.stop();
-            break;
-        default:
-            player.stop();
-            break;
-        }
-        prepareResult = result;
-        updatePosition();
-        processingState = ProcessingState.loading;
-        errorCode = null;
-        errorMessage = null;
-        enqueuePlaybackEvent();
-        int windowIndex = initialIndex != null ? initialIndex : 0;
-        player.setMediaSources(mediaSources, windowIndex, initialPosition);
-        player.setShuffleOrder(shuffleOrder);
-        player.prepare();
-        if (shouldPlayWhenReady) {
-            // prepare 后恢复，避免被 setMediaSources/stop 的内部状态覆盖。
-            player.setPlayWhenReady(true);
+        // MD3Music fork: 换源续播时 player.stop() 会让 ExoPlayer 进入 STATE_IDLE，
+        // 原逻辑随即 abandonAudioFocus；下一首 ready 后再 requestAudioFocus(GAIN)，
+        // 该重新申请在 MIUI/HyperOS 息屏后台会被 AS.HardeningEnforcer 硬拦截
+        // （logcat: Focus request DENIED ... procState:10），playing 被打回 false，
+        // 多首连播在第一首结束就停住。这里在整个换源窗口内保持已持有的焦点，
+        // 让后续 play 命中 HAVE_FOCUS 直接放行、不再向系统重新申请。
+        AudioFocusManager.setRetainFocusOnIdle(true);
+        try {
+            switch (processingState) {
+            case idle:
+                break;
+            case loading:
+                abortExistingConnection(false);
+                player.stop();
+                break;
+            default:
+                player.stop();
+                break;
+            }
+            prepareResult = result;
+            updatePosition();
+            processingState = ProcessingState.loading;
+            errorCode = null;
+            errorMessage = null;
+            enqueuePlaybackEvent();
+            int windowIndex = initialIndex != null ? initialIndex : 0;
+            player.setMediaSources(mediaSources, windowIndex, initialPosition);
+            player.setShuffleOrder(shuffleOrder);
+            player.prepare();
+            if (shouldPlayWhenReady) {
+                // prepare 后恢复，避免被 setMediaSources/stop 的内部状态覆盖。
+                player.setPlayWhenReady(true);
+            }
+        } finally {
+            AudioFocusManager.setRetainFocusOnIdle(false);
         }
     }
 

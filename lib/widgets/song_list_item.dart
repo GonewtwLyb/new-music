@@ -353,9 +353,11 @@ class SongListItem extends StatelessWidget {
                 icon: favorited ? Icons.favorite : Icons.favorite_border,
                 label: favorited ? '取消收藏' : '收藏',
                 active: favorited,
-                onTap: () => song.isOnline
-                    ? favorites.toggleFavorite(song)
-                    : localFavorites.toggleFavorite(song.id),
+                onTap: () => toggleFavoriteWithPlatformHint(
+                  song: song,
+                  favorites: favorites,
+                  localFavorites: localFavorites,
+                ),
               );
             },
           ),
@@ -971,9 +973,11 @@ class SongListItem extends StatelessWidget {
       button: true,
       label: isFavorited ? '取消收藏' : '收藏',
       child: GestureDetector(
-        onTap: () => song.isOnline
-            ? favoritesProvider.toggleFavorite(song)
-            : localFavoritesProvider.toggleFavorite(song.id),
+        onTap: () => toggleFavoriteWithPlatformHint(
+          song: song,
+          favorites: favoritesProvider,
+          localFavorites: localFavoritesProvider,
+        ),
         behavior: HitTestBehavior.opaque,
         // 44×44 触控盒（行高由 52 封面决定，不放宽视觉图标，行不位移）
         child: SizedBox(

@@ -209,6 +209,25 @@ public final class AudioFocusManager {
     forceKeepPlaying = keepPlaying;
   }
 
+  /**
+   * MD3Music fork: 「换源续播保持焦点」标志。
+   *
+   * <p>just_audio 在 load() 换源前会 player.stop() 让 ExoPlayer 进入 STATE_IDLE，原逻辑
+   * 随即 abandonAudioFocus；下一首 ready 后再 requestAudioFocus(GAIN)。在 MIUI/HyperOS
+   * 息屏后台，这次「重新申请焦点」会被 AS.HardeningEnforcer 直接 DENIED
+   * （logcat: Focus request DENIED ... procState:10），playing 被打回 false，
+   * 多首连播在息屏后第一首结束即停住。
+   *
+   * <p>置位期间（仅在换源窗口内）跨 STATE_IDLE 不放弃已持有的焦点：后续 play 时
+   * requestAudioFocus() 命中 HAVE_FOCUS 直接放行，不再向系统重新申请，从而绕开硬拦截。
+   */
+  private static volatile boolean retainFocusOnIdle = false;
+
+  /** MD3Music fork: 设置换源续播窗口内是否跨 STATE_IDLE 保持已持有的焦点。 */
+  public static void setRetainFocusOnIdle(boolean retain) {
+    retainFocusOnIdle = retain;
+  }
+
   /** MD3Music fork: 是否跳过 Media3 内置焦点处理（仅转发事件、不响应）。 */
   private static boolean shouldSkipFocusHandling(int focusChange) {
     if (ignoreAudioFocus) {
@@ -302,6 +321,11 @@ public final class AudioFocusManager {
       return PLAYER_COMMAND_PLAY_WHEN_READY;
     }
     if (!shouldHandleAudioFocus(playbackState)) {
+      // MD3Music fork: 换源续播窗口内（load() 的 player.stop() 使状态短暂 IDLE），
+      // 已持有焦点则不放弃，避免后台再次申请焦点被厂商硬拦截导致下一首停播。
+      if (retainFocusOnIdle && audioFocusState == AUDIO_FOCUS_STATE_HAVE_FOCUS) {
+        return PLAYER_COMMAND_PLAY_WHEN_READY;
+      }
       abandonAudioFocusIfHeld();
       setAudioFocusState(AUDIO_FOCUS_STATE_NOT_REQUESTED);
       return PLAYER_COMMAND_PLAY_WHEN_READY;

@@ -3228,6 +3228,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
         PlayHistorySyncService.instance.onSongEnded(
           reason: PlaybackEndReason.completed,
         );
+        // 听歌统计本地库同点结算「完整播放」：自然播完/单曲循环每圈各计 1 次。
+        // 内部幂等，随后切歌边沿的 `switched` 结算不会重复；异常结束已在上方
+        // `completedAbnormally` 判据排除。
+        // ignore: discarded_futures
+        ListenStatsRecordService.instance.onSongEnded(
+          reason: PlaybackEndReason.completed,
+        );
       }
 
       // 一起听接管自然播完（异常结束不接管，继续走下方重试链路）：
@@ -3322,6 +3329,17 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           // 结果是**只有第一圈**能上报「完整播放」，之后每圈都静默丢弃。
           // 守卫条件与切歌边沿保持一致（在线 + 有 albumAudioId）。
           final loopSong = _currentSong;
+          // 听歌统计：单曲循环每圈都算一次完整播放。本分支 `_currentSong` 不变，
+          // 切歌边沿不会触发；上方 completed 结算已把上一圈入库，这里为重播开新段
+          // （onSongStarted 幂等；异常重播走 isAbnormal 分支不经过此处；本地/网易云
+          // 歌同样记录，不受下方 albumAudioId 守卫限制）。
+          if (loopSong != null) {
+            // ignore: discarded_futures
+            ListenStatsRecordService.instance.onSongStarted(
+              song: loopSong,
+              playing: _isPlaying,
+            );
+          }
           final loopMixsongid = loopSong?.albumAudioId;
           if (loopSong != null &&
               loopSong.isOnline &&
@@ -6785,7 +6803,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final startIndex = _currentIndex;
-    // 自动跳过无法获取播放链接的歌曲，直到找到可播放的或全部试过
+    // 自动跳过无法获取播放链接的歌曲，直到找到可播放的或全部试过。
+    // 连续解析失败上限：音源整体故障（如脚本/换源接口 502）时，避免一次
+    // next() 把整个队列快速跳光；连续失败达到上限即停止跳过，转入失败/自愈处置。
+    // 上限取自设置「连续失败上限」（skipOnPlaybackErrorMax，默认 5，范围 1-10）。
+    final maxResolveSkips = SettingsRepository.skipOnPlaybackErrorMax.value;
+    var consecutiveResolveFailures = 0;
+    var hitResolveSkipLimit = false;
     for (int i = 0; i < _playlist.length; i++) {
       final nextIndex = (_currentIndex + 1) % _playlist.length;
       // 绕回起点：所有歌曲都试过了。md3 fork：live 跳过只推游标不动
@@ -6841,11 +6865,24 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
         stayOnFailure: false,
       );
 
+      // 连续解析失败达上限：停止继续跳过，避免音源整体故障时把队列跳光。
+      consecutiveResolveFailures++;
+      if (consecutiveResolveFailures >= maxResolveSkips) {
+        hitResolveSkipLimit = true;
+        break;
+      }
+
       // 非列表循环模式下，到末尾就停止尝试
       if (_currentIndex >= _playlist.length - 1 &&
           _loopMode != AppLoopMode.all) {
         break;
       }
+    }
+
+    if (hitResolveSkipLimit) {
+      // 音源整体不可用（多为脚本/换源接口异常，如 502）：给出一次明确提示，
+      // 避免用户误以为"乱跳歌"；具体失败仍走下方自愈/错误处置。
+      showToast('音源暂时不可用，已停止自动切歌', long: true);
     }
 
     // 所有歌曲都试过仍失败：队尾这首若属网络类，转入静默自愈（只 toast

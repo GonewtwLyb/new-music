@@ -42,6 +42,10 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
   String? _error;
   KugouAlbumDetail? _albumDetail;
 
+  /// 换源专辑（QQ/酷我/网易云/咪咕等）按名称匹配到的酷狗专辑 id。
+  /// 用于评论 `specialId` 兜底；酷狗专辑本身命中时保持 null。
+  String? _resolvedAlbumId;
+
   /// 页头真实封面是否已拿到加载完成的图片。喂给 `PlaylistCoverHero.destReady`：
   /// 进场飞行落位要等它变 true 才撤走，否则交接瞬间露出的是页头的兜底占位。
   final ValueNotifier<bool> _headerCoverReady = ValueNotifier<bool>(false);
@@ -232,16 +236,36 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
     setState(() {
       _isLoading = true;
       _error = null;
+      _resolvedAlbumId = null;
     });
     try {
       final api = KugouApiClient();
-      final detailFuture = api.getAlbumDetail(widget.album.id);
-      final songsFuture = api.getAlbumSongsAll(widget.album.id);
+      var albumId = widget.album.id;
+      final detailFuture = api.getAlbumDetail(albumId);
+      final songsFuture = api.getAlbumSongsAll(albumId);
 
       final results = await Future.wait([detailFuture, songsFuture]);
 
-      final detail = results[0] as KugouAlbumDetail?;
-      final songsResult = results[1] as KugouAlbumSongs?;
+      var detail = results[0] as KugouAlbumDetail?;
+      var songsResult = results[1] as KugouAlbumSongs?;
+
+      // 换源模式（QQ/酷我/网易云/咪咕等）的专辑：widget.album.id 是对方平台的专辑
+      // id，酷狗按 id 查不到歌曲。此时按「专辑名 + 歌手」在酷狗搜索同名专辑，命中后
+      // 用它自己的 id 重新拉取（与歌词/评论都走酷狗匹配的口径一致）。
+      if ((songsResult?.songs.isEmpty ?? true) &&
+          widget.album.name.trim().isNotEmpty) {
+        final resolved = await _resolveKugouAlbumId(api);
+        if (resolved != null && resolved != albumId) {
+          final d2 = await api.getAlbumDetail(resolved);
+          final s2 = await api.getAlbumSongsAll(resolved);
+          if (s2?.songs.isNotEmpty ?? false) {
+            albumId = resolved;
+            detail = d2 ?? detail;
+            songsResult = s2;
+            _resolvedAlbumId = resolved;
+          }
+        }
+      }
 
       setState(() {
         _albumDetail = detail;
@@ -256,6 +280,60 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
     setState(() {
       _isLoading = false;
     });
+  }
+
+  /// 非酷狗平台专辑：按「专辑名 + 歌手」在酷狗搜索同名专辑，返回其酷狗专辑 id。
+  ///
+  /// 命中要求：归一化后的专辑名相等；歌手有交集（找不到时退一步只认专辑名相等）。
+  /// 返回 `numericId ?? id` —— 与 [KugouAlbumBrief.toAlbum] 的取值口径一致。
+  Future<String?> _resolveKugouAlbumId(KugouApiClient api) async {
+    final name = widget.album.name.trim();
+    if (name.isEmpty) return null;
+    final artist = widget.album.artist.trim();
+    final queries = <String>[
+      if (artist.isNotEmpty) '$name $artist',
+      name,
+    ];
+    final target = _normalizeAlbumName(name);
+    for (final q in queries) {
+      final albums = await api.searchAlbums(q, pagesize: 30);
+      if (albums == null || albums.isEmpty) continue;
+      KugouAlbumBrief? matched;
+      // 先找「专辑名相等 + 歌手有交集」；找不到再退一步只认专辑名相等。
+      for (final a in albums) {
+        if (_normalizeAlbumName(a.name) != target) continue;
+        if (artist.isEmpty || _artistMatches(a.artistName, artist)) {
+          matched = a;
+          break;
+        }
+      }
+      if (matched == null) {
+        for (final a in albums) {
+          if (_normalizeAlbumName(a.name) == target) {
+            matched = a;
+            break;
+          }
+        }
+      }
+      if (matched != null) {
+        final id = (matched.numericId ?? matched.id).trim();
+        if (id.isNotEmpty) return id;
+      }
+    }
+    return null;
+  }
+
+  static String _normalizeAlbumName(String input) => input
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll(RegExp(r'[（）()\[\]【】]'), '');
+
+  static bool _artistMatches(String? candidate, String wanted) {
+    if (candidate == null) return false;
+    final c = _normalizeAlbumName(candidate);
+    final w = _normalizeAlbumName(wanted);
+    if (c.isEmpty || w.isEmpty) return false;
+    return c.contains(w) || w.contains(c);
   }
 
   // ==================== 收藏 ====================
@@ -465,7 +543,9 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
                 Divider(height: 1, color: colorScheme.outlineVariant.withValues(alpha: 0.3)),
                 Expanded(
                   child: PlaylistCommentsView(
-                    specialId: widget.album.globalCollectionId ?? widget.album.id,
+                    specialId: widget.album.globalCollectionId ??
+                        _resolvedAlbumId ??
+                        widget.album.id,
                     commentType: 'album',
                     scrollController: scrollController,
                   ),
@@ -972,6 +1052,15 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
                               child: AppEmptyState.inline(
                                 icon: Icons.search_off,
                                 title: '没有找到「$_searchQuery」相关的歌曲',
+                              ),
+                            ),
+                          // 无数据：其他平台专辑若在酷狗也匹配不到，给出空态而非空白页
+                          if (!_isLoading && _songs.isEmpty)
+                            SliverToBoxAdapter(
+                              child: AppEmptyState.inline(
+                                icon: Icons.album_outlined,
+                                title: '未找到该专辑的歌曲',
+                                subtitle: '其他平台的专辑会按名称在酷狗匹配，可能未收录',
                               ),
                             ),
                           // 宿主已把悬浮播放器高度合入底部 padding，这里显式补成可滚动空间，

@@ -10,6 +10,7 @@ import '../services/kugou_api/kugou_models.dart';
 import '../services/netease/netease_account_service.dart';
 import '../core/utils/app_toast.dart';
 import '../utils/playlist_write_payload.dart';
+import 'local_favorites_provider.dart';
 
 class FavoritesProvider extends ChangeNotifier {
   final FavoritesRepository _repository = FavoritesRepository();
@@ -462,4 +463,64 @@ class FavoritesProvider extends ChangeNotifier {
     final api = KugouApiClient();
     return await api.getUserPlaylist(page: page, pagesize: pagesize);
   }
+}
+
+/// 收藏最终落点：本地 / 云端·酷狗 / 云端·网易云（用于收藏后的平台提示）。
+enum _FavoriteSink { local, kugou, netease }
+
+/// 该歌曲收藏会落到哪里，与 [FavoritesProvider.toggleFavorite] 的落点口径一致：
+///   * 本地文件 → 本地收藏；
+///   * 网易云歌曲且已登录 → 同步网易云「我喜欢的音乐」（云端·网易云）；
+///   * 酷狗歌曲且已登录 → 同步酷狗「我喜欢」（云端·酷狗）；
+///   * 其余脚本源 / 未登录 → 仅落 App 内收藏（本地）。
+_FavoriteSink _favoriteSinkFor(Song song) {
+  if (!song.isOnline) return _FavoriteSink.local;
+  if (song.effectivePlatform == 'netease' &&
+      NeteaseAccountService.instance.isLoggedIn) {
+    return _FavoriteSink.netease;
+  }
+  if (!song.isScriptSong && KugouApiClient().isLoggedIn) {
+    return _FavoriteSink.kugou;
+  }
+  return _FavoriteSink.local;
+}
+
+String _favoriteSinkAddText(_FavoriteSink sink) => switch (sink) {
+  _FavoriteSink.local => '已收藏到本地',
+  _FavoriteSink.kugou => '已收藏到云端（酷狗）',
+  _FavoriteSink.netease => '已收藏到云端（网易云）',
+};
+
+String _favoriteSinkRemoveText(_FavoriteSink sink) => switch (sink) {
+  _FavoriteSink.local => '已取消本地收藏',
+  _FavoriteSink.kugou => '已取消酷狗云端收藏',
+  _FavoriteSink.netease => '已取消网易云云端收藏',
+};
+
+/// 收藏 / 取消收藏，并在成功后给出「本地 / 云端（酷狗 / 网易云）」平台提示。
+///
+/// 播放页红心与各歌曲列表行红心统一走这里，保证全应用的收藏口径与文案一致。
+/// 收藏失败（登录失效 / 网络异常）时上游已各自弹过错误提示，本函数据此只在
+/// 收藏态确实翻转后才提示，避免错误提示与成功提示前后脚重复打扰。
+Future<void> toggleFavoriteWithPlatformHint({
+  required Song song,
+  required FavoritesProvider favorites,
+  required LocalFavoritesProvider localFavorites,
+}) async {
+  final wasFavorited = song.isOnline
+      ? favorites.isFavorite(song.id)
+      : localFavorites.isFavorite(song.id);
+  final sink = _favoriteSinkFor(song);
+  if (song.isOnline) {
+    await favorites.toggleFavorite(song);
+  } else {
+    await localFavorites.toggleFavorite(song.id);
+  }
+  final nowFavorited = song.isOnline
+      ? favorites.isFavorite(song.id)
+      : localFavorites.isFavorite(song.id);
+  if (nowFavorited == wasFavorited) return;
+  showToast(
+    wasFavorited ? _favoriteSinkRemoveText(sink) : _favoriteSinkAddText(sink),
+  );
 }

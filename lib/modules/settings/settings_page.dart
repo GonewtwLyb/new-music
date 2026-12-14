@@ -394,7 +394,7 @@ class _SettingsPageState extends State<SettingsPage>
   bool _pauseFadeEnabled = false;
   // 播放失败是否自动切歌（默认关闭），以及最多连续切歌多少首
   bool _skipOnPlaybackError = false;
-  int _skipOnPlaybackErrorMax = 3;
+  int _skipOnPlaybackErrorMax = 5;
   // 伴唱功能总开关（默认关闭；关闭时播放页不显示伴唱入口）
   bool _accompanyFeatureEnabled = false;
   // 伴唱伴奏来源（在线伴奏 / 端侧分离；默认在线）
@@ -5916,39 +5916,40 @@ class _SettingsPageState extends State<SettingsPage>
             _settingsRepository.setSkipOnPlaybackError(value);
           },
         ),
-        // 从属项：关闭自动切歌时上限没有意义
-        if (_skipOnPlaybackError)
-          ListTile(
-            title: const Text('最多连续切歌'),
-            subtitle: TvDropdownMenu<int>(
-              items: [
-                for (var n = 1; n <= 10; n++)
-                  M3EDropdownItem(
-                    label: '$n 首',
-                    value: n,
-                    selected: _skipOnPlaybackErrorMax == n,
-                  ),
-              ],
-              singleSelect: true,
-              showChipAnimation: false,
-              fieldStyle: const M3EDropdownFieldStyle(
-                hintText: '选择最多连续切歌数量',
-                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              ),
-              onSelectionChanged: (selected) {
-                // 单选下再次点击已选中项会被取消选中：强制重建以恢复原值
-                if (selected.isEmpty) {
-                  setState(() {});
-                  return;
-                }
-                final value = selected.first.value;
-                if (value == _skipOnPlaybackErrorMax) return;
-                AppHaptics.lightImpact(HapticCategory.control);
-                setState(() => _skipOnPlaybackErrorMax = value);
-                _settingsRepository.setSkipOnPlaybackErrorMax(value);
-              },
+        // 连续失败上限：next() 自动跳过取不到播放链接的歌曲时，连续失败达到
+        // 此数即停止继续跳过（默认 5）；开启上方「播放失败自动切歌」后同样作为其上限。
+        // 始终可见（不依赖上方开关），因为自动跳过下一首的防护始终生效。
+        ListTile(
+          title: const Text('连续失败上限'),
+          subtitle: TvDropdownMenu<int>(
+            items: [
+              for (var n = 1; n <= 10; n++)
+                M3EDropdownItem(
+                  label: '$n 首',
+                  value: n,
+                  selected: _skipOnPlaybackErrorMax == n,
+                ),
+            ],
+            singleSelect: true,
+            showChipAnimation: false,
+            fieldStyle: const M3EDropdownFieldStyle(
+              hintText: '连续跳过多少首后停止（默认 5）',
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             ),
+            onSelectionChanged: (selected) {
+              // 单选下再次点击已选中项会被取消选中：强制重建以恢复原值
+              if (selected.isEmpty) {
+                setState(() {});
+                return;
+              }
+              final value = selected.first.value;
+              if (value == _skipOnPlaybackErrorMax) return;
+              AppHaptics.lightImpact(HapticCategory.control);
+              setState(() => _skipOnPlaybackErrorMax = value);
+              _settingsRepository.setSkipOnPlaybackErrorMax(value);
+            },
           ),
+        ),
         // search: 歌曲淡入淡出 交叉淡化 crossfade 渐入渐出 叠加 衔接 无缝 过渡
         SwitchListTile(
           title: const Text('歌曲淡入淡出'),

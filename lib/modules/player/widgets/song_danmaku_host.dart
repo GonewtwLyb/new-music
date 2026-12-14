@@ -2,7 +2,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:m3e_core/m3e_core.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
@@ -23,7 +22,6 @@ import '../../../providers/song_match_provider.dart';
 import '../../../services/kugou_api/kugou_api_client.dart';
 import '../../../services/kugou_api/kugou_models.dart';
 import '../../../widgets/danmaku/scroll_danmaku_layer.dart';
-import '../comment_compose_sheet.dart';
 
 /// 这首歌能不能发/收弹幕 —— 唯一判定处，播放页两处 `_openComposeSheet` 与宿主共用。
 ///
@@ -128,9 +126,6 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
   /// 由颜色镜像的哨值 -1 表示，与 overrideColor 互斥。
   bool _randomColor = false;
 
-  /// v47：只看弹幕——隐藏右下角"发弹幕"按钮（设置页可调）。
-  bool _readOnly = false;
-
   /// v52：整体透明度（0.1~1.0，1.0=不透明）。
   double _opacity = 1.0;
 
@@ -153,9 +148,6 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
   /// 上次尝试加载时时长还未知 —— 挂起等下一次通知补拉，避免空手。
   bool _awaitingDuration = false;
 
-  /// 自发送弹幕 id 的自增序号：同一微秒内连发两条时保证 id 唯一。
-  int _seq = 0;
-
   @override
   void initState() {
     super.initState();
@@ -166,20 +158,12 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
     _speedScale = SettingsRepository.songDanmakuSpeed.value;
     _overrideColor = _colorOf(SettingsRepository.songDanmakuColor.value);
     _randomColor = _isRandomColor(SettingsRepository.songDanmakuColor.value);
-    _readOnly = SettingsRepository.songDanmakuReadOnly.value;
     _opacity = SettingsRepository.songDanmakuOpacity.value;
     SettingsRepository.songDanmakuEnabled.addListener(_onSettingsChanged);
     SettingsRepository.songDanmakuSpeed.addListener(_onAppearanceChanged);
     SettingsRepository.songDanmakuColor.addListener(_onAppearanceChanged);
     SettingsRepository.songDanmakuOpacity.addListener(_onAppearanceChanged);
-    SettingsRepository.songDanmakuReadOnly.addListener(_onReadOnlyChanged);
     SongDanmakuHost.delivery.addListener(_onDelivery);
-  }
-
-  /// v47：只看弹幕开关（隐藏/显示右下角"发弹幕"按钮）。
-  void _onReadOnlyChanged() {
-    if (!mounted) return;
-    setState(() => _readOnly = SettingsRepository.songDanmakuReadOnly.value);
   }
 
   /// v46：速度/颜色变化只影响后续 spawn 与绘制步长——setState 刷新传参即可。
@@ -232,7 +216,6 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
     SettingsRepository.songDanmakuSpeed.removeListener(_onAppearanceChanged);
     SettingsRepository.songDanmakuColor.removeListener(_onAppearanceChanged);
     SettingsRepository.songDanmakuOpacity.removeListener(_onAppearanceChanged);
-    SettingsRepository.songDanmakuReadOnly.removeListener(_onReadOnlyChanged);
     SongDanmakuHost.delivery.removeListener(_onDelivery);
     _player?.positionNotifier.removeListener(_onPositionSample);
     _player?.removeListener(_onPlayerChanged);
@@ -557,32 +540,6 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
     _danmaku.spawn(entry);
   }
 
-  void _openComposer() {
-    final hash = _hash;
-    final song = _player?.currentSong;
-    if (hash == null || song == null) return;
-    showCommentComposeSheet(
-      context,
-      song: song,
-      startInDanmakuMode: true,
-      // 弹层只管取文本与发远端；上屏与落盘回到宿主，因为只有宿主知道当前
-      // 播放位置（弹幕的时间轴坐标）和自增序号。
-      onDanmakuSent: (text) {
-        _seq++;
-        SongDanmakuHost.deliver(
-          DanmakuEntry(
-            time: _player?.position ?? Duration.zero,
-            text: text,
-            // 微秒时间戳在同微秒内仍可能重复，叠加自增序号保证唯一
-            id: 'local-${DateTime.now().microsecondsSinceEpoch}-$_seq',
-            selfSend: true,
-          ),
-          hash,
-        );
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     // 关闭态原样返回封面：零额外层级、零额外功耗。
@@ -608,26 +565,6 @@ class _SongDanmakuHostState extends State<SongDanmakuHost> {
             ),
           ),
         ),
-        // v47：只看弹幕——隐藏"发弹幕"按钮（设置页开关）。
-        if (!_readOnly)
-          Positioned(
-            right: 8,
-            bottom: 8,
-            child: M3EFilledButton.tonal(
-              onPressed: _openComposer,
-              tooltip: '发弹幕',
-              shape: M3EButtonShape.round,
-              decoration: M3EButtonDecoration(
-                fixedSize: const Size(40, 40),
-                padding: EdgeInsets.zero,
-                backgroundColor:
-                    WidgetStatePropertyAll(colorScheme.secondaryContainer),
-                foregroundColor:
-                    WidgetStatePropertyAll(colorScheme.onSecondaryContainer),
-              ),
-              child: const Icon(Icons.subtitles_outlined, size: 20),
-            ),
-          ),
       ],
     );
   }

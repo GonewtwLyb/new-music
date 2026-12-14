@@ -6,8 +6,6 @@ import 'package:sqflite/sqflite.dart' show databaseFactory;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show Database, OpenDatabaseOptions, databaseFactoryFfi, sqfliteFfiInit;
 
-import '../../services/kugou_api/kugou_api_client.dart';
-
 bool _dbFactoryReady = false;
 
 /// 确保 sqflite 数据库工厂在当前平台可用。
@@ -32,8 +30,9 @@ Future<void> ensureDbFactory() async {
 
 /// 听歌统计本地数据库（SQLite，非单例）。
 ///
-/// 每条播放记录带 `user_id` 实现账号隔离：写入时实时取当前酷狗账号，
-/// 查询按当前账号过滤；跨账号数据保留在同一库中，切回账号统计可延续。
+/// 归属用**与账号无关的稳定本地 key**（见 [stableUserId]）：写入/查询都用它，
+/// 不再绑定酷狗登录态，未登录或切换账号都不会落空桶/隔离统计。旧库首次打开时
+/// 会把历史行统一迁移到该 key（见 [_migrateLegacyUserIds]）。
 ///
 /// 与 [HistoryRepository] 不同，这里没有内存缓存/单例约束，
 /// 允许多实例（测试通过 [ListenStatsDb] 注入临时路径绕开 path_provider）。
@@ -48,10 +47,16 @@ class ListenStatsDb {
   /// 当前句柄归属的账号（开库时记录，操作前校验）。
   String? _dbUser;
 
-  String get _userId {
-    final uid = KugouApiClient().userid;
-    return (uid == null || uid.isEmpty) ? '' : uid;
-  }
+  /// 历史 user_id 是否已迁移到稳定本地 key（每实例一次）。
+  bool _legacyUserMigrated = false;
+
+  /// 稳定的本地统计归属 id：与酷狗登录态、账号切换完全无关。
+  ///
+  /// 旧实现取 `KugouApiClient().userid`：未登录时为 ''（落空桶），切换账号会
+  /// 换桶导致历史统计被隔离。这里改为固定本地 key —— 每台设备各自一份库，
+  /// 固定 key 即天然稳定，登录/切号都不再影响归属，所有本地播放统一记账。
+  static const String stableUserId = 'local';
+  String get _userId => stableUserId;
 
   /// 默认库路径：应用支持目录/listen_stats.db（与播放游标文件同目录策略，
   /// 参考 player_state_repository.dart 的 _cursorFile）。
@@ -80,8 +85,28 @@ class ListenStatsDb {
         onCreate: _onCreate,
       ),
     );
+    // 首次打开：把旧版按酷狗 uid / 空串归属的历史记录统一迁移到稳定本地 key。
+    await _migrateLegacyUserIds(_db!);
     _dbUser = user;
     return _db!;
+  }
+
+  /// 把历史 `user_id`（旧版绑定酷狗 uid 或未登录空串）一次性迁移到 [stableUserId]。
+  ///
+  /// 幂等：每实例只跑一次，重复打开/重开库都不再执行；失败静默（不阻塞使用）。
+  Future<void> _migrateLegacyUserIds(Database db) async {
+    if (_legacyUserMigrated) return;
+    _legacyUserMigrated = true;
+    try {
+      await db.update(
+        'play_records',
+        <String, Object?>{'user_id': _userId},
+        where: 'user_id != ?',
+        whereArgs: <Object?>[_userId],
+      );
+    } catch (_) {
+      // 迁移失败不阻塞：旧数据留待下次（新实例）重试
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -144,7 +169,7 @@ class ListenStatsDb {
     });
   }
 
-  /// 统计当前账号的记录条数。[validOnly] 为 true 时只数有效播放。
+  /// 统计本地统计归属的记录条数。[validOnly] 为 true 时只数有效播放。
   Future<int> countByUser({required bool validOnly}) async {
     final db = await _open();
     final rows = await db.rawQuery(
@@ -164,17 +189,17 @@ class ListenStatsDb {
     await db.close();
   }
 
-  /// 账号切换时的显式重置钩子：关闭当前句柄，下一次操作会按新账号重开。
+  /// 显式重置钩子：关闭当前句柄，下一次操作会重新打开（归依旧为稳定本地 key）。
   ///
-  /// 不删除任何数据——账号隔离依赖 `user_id` 字段过滤，各账号的统计
-  /// 各自保留，切回账号后可延续。这里只负责丢弃可能过期归属的句柄。
+  /// 归属已与账号无关（见 [stableUserId]），切换登录态不再隔离统计；此处仅
+  /// 负责丢弃可能过期的数据库句柄，不删除任何数据。
   Future<void> resetForAccountSwitch() async {
     await close();
   }
 
   // ==================== 聚合查询（听歌统计页数据源） ====================
   //
-  // 全部带 user_id 过滤（走 [KugouApiClient.userid]，与写入同一账号口径），
+  // 全部带 user_id 过滤（走稳定本地 key [stableUserId]，与写入同一口径），
   // 时间范围为左闭右开 [startMs, endMs)，[validOnly] 控制是否只算有效播放。
 
   /// 拼装公共过滤条件（账号 + 有效 + 时间窗）。
@@ -298,21 +323,68 @@ class ListenStatsDb {
     return rows.isEmpty ? null : rows.first;
   }
 
-  /// 按曲目聚合的 Top 榜（key=曲名，count=次数，playedMs=净时长，
-  /// repArtist=代表演唱者）。
+  /// 按曲目聚合的 Top 榜。
+  ///
+  /// **按 `song_id` 聚合**（不再按曲名）：同一首歌跨多段播放合并为一条，
+  /// 避免「同名不同曲被错并」「同一首歌因跨源/历史曲名微差被拆成多条」。
+  /// `song_id` 为空时退回按曲名分组。返回字段与其它维度一致：
+  /// key=代表曲名、count=次数、playedMs=净时长、repTitle/repArtist=代表曲目。
   Future<List<Map<String, Object?>>> topTracks({
     int? startMs,
     int? endMs,
     int limit = 10,
     bool validOnly = true,
-  }) {
-    return _topBy(
-      column: 'title',
-      startMs: startMs,
-      endMs: endMs,
-      limit: limit,
-      validOnly: validOnly,
+  }) async {
+    final db = await _open();
+    final (cond, args) =
+        _rangeCond(startMs: startMs, endMs: endMs, validOnly: validOnly);
+    final rows = await db.rawQuery(
+      "SELECT COALESCE(NULLIF(TRIM(song_id), ''), title) AS grp, "
+      'COUNT(*) AS cnt, COALESCE(SUM(played_ms), 0) AS total_ms '
+      'FROM play_records WHERE $cond GROUP BY grp',
+      args,
     );
+    final agg = <String, ({int count, int playedMs})>{};
+    for (final r in rows) {
+      final key = (r['grp'] as String?) ?? '';
+      final cnt = r['cnt'] as int;
+      final totalMs = r['total_ms'] as int;
+      final prev = agg[key];
+      agg[key] = prev == null
+          ? (count: cnt, playedMs: totalMs)
+          : (count: prev.count + cnt, playedMs: prev.playedMs + totalMs);
+    }
+    final keys = agg.keys.toList()
+      ..sort((a, b) {
+        final byCount = agg[b]!.count.compareTo(agg[a]!.count);
+        if (byCount != 0) return byCount;
+        final byMs = agg[b]!.playedMs.compareTo(agg[a]!.playedMs);
+        if (byMs != 0) return byMs;
+        return a.compareTo(b);
+      });
+    final result = <Map<String, Object?>>[];
+    for (final key in keys.take(limit)) {
+      final a = agg[key]!;
+      // 代表曲目：该 song_id 组内净播放时长最长的一条（并列取最近播放）。
+      final repRows = await db.rawQuery(
+        "SELECT title, artist FROM play_records WHERE $cond "
+        "AND COALESCE(NULLIF(TRIM(song_id), ''), title) = ? "
+        'GROUP BY title '
+        'ORDER BY SUM(played_ms) DESC, MAX(played_at) DESC LIMIT 1',
+        <Object?>[...args, key],
+      );
+      final rep = repRows.isEmpty ? null : repRows.first;
+      final repTitle = rep?['title'] as String?;
+      result.add(<String, Object?>{
+        'key': (repTitle == null || repTitle.trim().isEmpty) ? key : repTitle,
+        'count': a.count,
+        'playedMs': a.playedMs,
+        'repTitle': repTitle,
+        'repArtist': rep?['artist'] as String?,
+        'isUnknown': false,
+      });
+    }
+    return result;
   }
 
   /// 按艺人聚合的 Top 榜（NULL/空艺人归"未知艺人"桶并标记 isUnknown，

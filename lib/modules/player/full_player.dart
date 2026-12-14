@@ -3504,8 +3504,6 @@ class _FullPlayerState extends State<FullPlayer>
                     final listen = listenTogetherTopBarSegment(context);
                     return TopBarTrailingCapsule(
                       segments: [
-                        if (!widget.dockMode)
-                          _qualityTopBarSegment(playerProvider),
                         ?sleep,
                         ?listen,
                       ],
@@ -3554,26 +3552,6 @@ class _FullPlayerState extends State<FullPlayer>
     );
 
     return bar;
-  }
-
-  /// 顶栏尾部胶囊里的「音质」一格 —— 与睡眠定时、一起听、⋯ 共用同一颗连体背景。
-  ///
-  /// 它是**播放与输出面板的唯一入口**：投屏 / 音量 / 音质三件事同屏，所以这里
-  /// 点一下开面板（而不是旧音质弹窗），面板底部就是四档音质。本地歌曲屏蔽点击
-  /// （`onTap` 给 null，胶囊据此让整格不响应也不出涟漪）；长按仍是音量面板，
-  /// 与触屏旧口径一致，省一步打开面板。
-  /// `collapseOnlyWithPeers` = 旁边还有睡眠/一起听时才缩成一颗音符。
-  TopBarTrailingSegment _qualityTopBarSegment(PlayerProvider playerProvider) {
-    final song = playerProvider.currentSong;
-    final isLocal = song is Song && !song.isOnline;
-    return TopBarTrailingSegment(
-      icon: Icons.music_note,
-      label: playerProvider.currentQualityLabel,
-      semanticsLabel: '播放与输出',
-      collapseOnlyWithPeers: true,
-      onTap: isLocal ? null : () => showPlaybackCenterSheet(context),
-      onLongPress: () => _showVolumeDialog(playerProvider),
-    );
   }
 
   /// 本地歌曲：只读显示码率推断的音质，禁用点击切换。
@@ -4990,7 +4968,8 @@ class _FullPlayerState extends State<FullPlayer>
   }
 
   void _showMoreMenu(BuildContext rootContext) {
-    final song = context.read<PlayerProvider>().currentSong;
+    final player = context.read<PlayerProvider>();
+    final song = player.currentSong;
     if (song == null) return;
 
     // 动态标题原为 ListTile 文案（专辑名/歌手名截断），改宫格后不再需要。
@@ -5078,6 +5057,29 @@ class _FullPlayerState extends State<FullPlayer>
                       _pageNavigator(rootContext)?.push(
                         MaterialPageRoute(builder: (_) => const SongInfoPage()),
                       );
+                    },
+                  ),
+                // 音质入口：原先在顶栏尾部胶囊，现收进「更多」菜单。
+                // 点击打开「播放与输出」面板（投屏/音量/音质三件事同屏）。
+                ListTile(
+                  leading: const Icon(Icons.music_note),
+                  title: const Text('音质'),
+                  trailing: Text(player.currentQualityLabel),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    showPlaybackCenterSheet(rootContext);
+                  },
+                ),
+                // 发弹幕入口：原先在封面右下角的悬浮按钮，现收进「更多」菜单。
+                // 仅在线可发弹幕的歌曲、且未开启「只看弹幕」时出现（与原按钮口径一致）。
+                if (songDanmakuUsable(song) &&
+                    !SettingsRepository.songDanmakuReadOnly.value)
+                  ListTile(
+                    leading: const Icon(Icons.subtitles_outlined),
+                    title: const Text('发弹幕'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _openComposeSheet();
                     },
                   ),
                 // Windows 输出设备选择已并入顶栏「播放与输出」面板的输出页
